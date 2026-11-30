@@ -1,26 +1,23 @@
-//! Evaluasi frame murni CPU & pengkodean primitif vektor ke [`vello::Scene`].
+//! Pure-CPU frame evaluation and encoding of vector primitives into [`vello::Scene`].
 //!
-//! Mendukung:
-//! - Jendela waktu `start`/`end` per lapisan
-//! - `Shape::Group` hierarkis (komposisi affine + opacity dari induk ke anak)
-//! - `Shape::Image` PNG tercache (`peniko::ImageData`) + opsional clip sudut membulat
-//! - Parameter efek ber-track (animasi `radius`/`intensity`/`offset` per waktu `t`)
-//! - Teks Parley (BiDi/RTL, letter-spacing, line-height, variable weight, fallback font)
+//! Supports per-layer `[start, end)` visibility windows, hierarchical
+//! `Shape::Group` transforms/opacity, cached PNG `Shape::Image` layers,
+//! keyframe-animated effect parameters, and Parley text layouts.
 
-use motion_text::{TextEngine, TextLayout, TextSpec};
+use motix_text::{TextEngine, TextLayout, TextSpec};
 use peniko::kurbo::{Affine, Circle, Point, RoundedRect};
 use peniko::{Blob, Color, Fill, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
-use scene_core::particle::{sampel_partikel_jejak, ParticleSpec};
+use scene_core::particle::{sample_particles_with_trail, ParticleSpec};
 use scene_core::{parse_color_hex, Layer, LayerState, Scene};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 
-/// Batas lapisan ber-efek per frame — disinkronkan dari `scene-core`.
-pub use scene_core::MAKS_LAPISAN_EFEK;
+/// Maximum number of layers with active effects per frame (re-exported from `scene-core`).
+pub use scene_core::MAX_EFFECT_LAYERS;
 
-/// Galat render dengan pesan yang bisa langsung ditampilkan ke agen.
+/// Rendering error carrying a single-line diagnostic message.
 #[derive(Debug)]
 pub struct RenderError(pub String);
 
@@ -32,48 +29,48 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-/// Cache gambar PNG terdekode antar frame agar file tidak dibaca ulang tiap frame.
+/// Decoded PNG image cache reused across frames to avoid redundant disk I/O.
 #[derive(Default)]
 pub struct ImageCache {
     cache: HashMap<String, ImageData>,
 }
 
 impl ImageCache {
-    pub fn baru() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn muat_png(&mut self, path: &str) -> Result<ImageData, RenderError> {
+    pub fn load_png(&mut self, path: &str) -> Result<ImageData, RenderError> {
         if let Some(img) = self.cache.get(path) {
             return Ok(img.clone());
         }
         let file = File::open(path)
-            .map_err(|e| RenderError(format!("tidak bisa membuka gambar '{path}': {e}")))?;
+            .map_err(|e| RenderError(format!("cannot open image '{path}': {e}")))?;
         let mut decoder = png::Decoder::new(BufReader::new(file));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
         let mut reader = decoder
             .read_info()
-            .map_err(|e| RenderError(format!("gambar PNG '{path}' tidak sah: {e}")))?;
+            .map_err(|e| RenderError(format!("invalid PNG image '{path}': {e}")))?;
         let buf_len = reader
             .output_buffer_size()
-            .ok_or_else(|| RenderError(format!("ukuran gambar PNG '{path}' meluap")))?;
+            .ok_or_else(|| RenderError(format!("PNG image '{path}' buffer size overflow")))?;
         let mut buf = vec![0u8; buf_len];
         let info = reader
             .next_frame(&mut buf)
-            .map_err(|e| RenderError(format!("gagal mendekode PNG '{path}': {e}")))?;
+            .map_err(|e| RenderError(format!("failed to decode PNG '{path}': {e}")))?;
         let raw = &buf[..info.buffer_size()];
         let rgba: Vec<u8> = match info.color_type {
             png::ColorType::Rgba => raw.to_vec(),
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in raw.chunks_exact(3) {
+                for px in raw.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in raw.chunks_exact(2) {
+                for px in raw.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
@@ -85,9 +82,9 @@ impl ImageCache {
                 }
                 out
             }
-            lain => {
+            other => {
                 return Err(RenderError(format!(
-                    "format warna PNG '{path}' ({lain:?}) tidak didukung"
+                    "unsupported PNG color type ({other:?}) in '{path}'"
                 )));
             }
         };
@@ -103,16 +100,16 @@ impl ImageCache {
     }
 }
 
-/// Satu partikel siap gambar.
+/// A single resolved particle ready for vector encoding.
 #[derive(Debug, Clone, Copy)]
-pub struct PartikelDraw {
+pub struct ParticleDraw {
     pub pos: [f32; 2],
     pub radius: f32,
     pub softness: f32,
     pub color: [f32; 4],
 }
 
-/// Primitif gambar yang sudah diresolusi warna, gambar, & layout teksnya.
+/// Resolved drawable primitive with parsed colors, images, and text layout.
 #[derive(Debug, Clone)]
 pub enum DrawKind {
     Rect {
@@ -130,7 +127,7 @@ pub enum DrawKind {
         color: [f32; 4],
     },
     Particles {
-        items: Vec<PartikelDraw>,
+        items: Vec<ParticleDraw>,
     },
     Image {
         image: ImageData,
@@ -143,8 +140,7 @@ pub enum DrawKind {
     },
 }
 
-/// Satu lapisan visual siap dikodekan ke [`vello::Scene`], membawa transformasi
-/// affine & opacity terkomposisi (termasuk pewarisan dari `Group` induk).
+/// A resolved visual layer with its composed world affine transform and opacity.
 #[derive(Debug, Clone)]
 pub struct LayerDraw {
     pub transform: Affine,
@@ -152,79 +148,81 @@ pub struct LayerDraw {
     pub kind: DrawKind,
 }
 
-/// Hasil evaluasi murni CPU: scene + waktu → daftar item render berurutan z-order.
+/// Pure-CPU evaluation result for a single timestamp in back-to-front z-order.
 #[derive(Debug, Clone)]
 pub struct BuiltFrame {
     pub background: [f32; 4],
     pub items: Vec<FrameItem>,
 }
 
-/// Satu item pada urutan gambar frame.
+/// A render pass item in a [`BuiltFrame`].
 #[derive(Debug, Clone)]
 pub enum FrameItem {
-    /// Rangkaian lapisan tanpa efek — dikodekan bersama dalam satu `vello::Scene`.
+    /// Contiguous sequence of layers without active effects, batched into one `vello::Scene`.
     Run { layers: Vec<LayerDraw> },
-    /// Satu lapisan ber-efek — dirender Vello ke buffer lapisan transparan + rantai compute.
-    Efek {
+    /// Single layer with active effects rendered to an offscreen buffer and processed via compute.
+    Effect {
         layer: LayerDraw,
-        rencana: RencanaEfek,
+        plan: EffectPlan,
         region: [u32; 4],
     },
 }
 
-/// Rencana efek satu lapisan pada waktu `t`, warna & track sudah dievaluasi.
+/// Evaluated per-layer post-processing parameters at timestamp `t`.
 #[derive(Debug, Clone, Default)]
-pub struct RencanaEfek {
+pub struct EffectPlan {
     pub blur: Option<f32>,
-    pub glow: Option<RencanaGlow>,
-    pub shadow: Option<RencanaShadow>,
+    pub glow: Option<GlowPlan>,
+    pub shadow: Option<ShadowPlan>,
 }
 
-impl RencanaEfek {
-    pub fn kosong(&self) -> bool {
+impl EffectPlan {
+    pub fn is_empty(&self) -> bool {
         self.blur.is_none() && self.glow.is_none() && self.shadow.is_none()
     }
 }
 
+/// Evaluated glow effect parameters.
 #[derive(Debug, Clone, Copy)]
-pub struct RencanaGlow {
-    pub warna: [f32; 3],
-    pub intensitas: f32,
+pub struct GlowPlan {
+    pub color: [f32; 3],
+    pub intensity: f32,
     pub radius: f32,
 }
 
+/// Evaluated drop shadow effect parameters.
 #[derive(Debug, Clone, Copy)]
-pub struct RencanaShadow {
-    pub warna: [f32; 3],
+pub struct ShadowPlan {
+    pub color: [f32; 3],
     pub alpha: f32,
     pub offset: [f32; 2],
     pub radius: f32,
 }
 
-/// Sigma kernel Gaussian: setengah radius scene, minimum 0.5 agar tidak nol.
-pub fn sigma_gaussian(radius: f32) -> f32 {
+/// Gaussian kernel sigma: half the scene blur radius, clamped to a minimum of `0.5`.
+pub fn gaussian_sigma(radius: f32) -> f32 {
     (radius * 0.5).max(0.5)
 }
 
-/// Jumlah tap per sisi untuk sebuah radius blur (maksimum 64 sesuai shader).
-pub fn tap_gaussian(radius: f32) -> u32 {
-    let sigma = sigma_gaussian(radius);
+/// Number of kernel taps per side for a given blur radius (capped at 64 to match the shader).
+pub fn gaussian_taps(radius: f32) -> u32 {
+    let sigma = gaussian_sigma(radius);
     (3.0 * sigma).ceil().clamp(1.0, 64.0) as u32
 }
 
-/// Resolusi efek lapisan pada detik `t` (mendukung track animasi pada radius/intensity/offset).
-pub fn rencana_efek(
+/// Evaluates a layer's effect tracks at timestamp `t` into an [`EffectPlan`].
+pub fn resolve_effect_plan(
     effects: &[scene_core::Effect],
     t: f64,
-    id_lapisan: &str,
-) -> Result<RencanaEfek, RenderError> {
-    let mut r = RencanaEfek::default();
-    for efek in effects {
-        match efek {
+    layer_id: &str,
+) -> Result<EffectPlan, RenderError> {
+    let mut plan = EffectPlan::default();
+    for effect in effects {
+        match effect {
             scene_core::Effect::Blur { radius } => {
                 let rad = radius.sample(t, 0.0).clamp(0.0, 40.0);
                 if rad > 0.0 {
-                    r.blur = Some(rad);
+                    plan.blur = Some(rad);
                 }
             }
             scene_core::Effect::Glow { radius, intensity, color } => {
@@ -232,11 +230,11 @@ pub fn rencana_efek(
                 let int = intensity.sample(t, 0.8).clamp(0.0, 5.0);
                 if rad > 0.0 && int > 0.0 {
                     let c = parse_color_hex(color)
-                        .map_err(|e| RenderError(format!("lapisan '{id_lapisan}': {e}")))?
+                        .map_err(|e| RenderError(format!("layer '{layer_id}': {e}")))?
                         .to_array();
-                    r.glow = Some(RencanaGlow {
-                        warna: [c[0], c[1], c[2]],
-                        intensitas: int * c[3],
+                    plan.glow = Some(GlowPlan {
+                        color: [c[0], c[1], c[2]],
+                        intensity: int * c[3],
                         radius: rad,
                     });
                 }
@@ -245,11 +243,11 @@ pub fn rencana_efek(
                 let rad = radius.sample(t, 0.0).clamp(0.0, 40.0);
                 if rad > 0.0 {
                     let c = parse_color_hex(color)
-                        .map_err(|e| RenderError(format!("lapisan '{id_lapisan}': {e}")))?
+                        .map_err(|e| RenderError(format!("layer '{layer_id}': {e}")))?
                         .to_array();
                     let off = offset.sample(t, [0.0, 0.0]);
-                    r.shadow = Some(RencanaShadow {
-                        warna: [c[0], c[1], c[2]],
+                    plan.shadow = Some(ShadowPlan {
+                        color: [c[0], c[1], c[2]],
                         alpha: c[3],
                         offset: off,
                         radius: rad,
@@ -258,10 +256,10 @@ pub fn rencana_efek(
             }
         }
     }
-    Ok(r)
+    Ok(plan)
 }
 
-pub(crate) fn warna_peniko(c: [f32; 4]) -> Color {
+pub(crate) fn to_peniko_color(c: [f32; 4]) -> Color {
     Color::new([
         c[0].clamp(0.0, 1.0),
         c[1].clamp(0.0, 1.0),
@@ -270,7 +268,7 @@ pub(crate) fn warna_peniko(c: [f32; 4]) -> Color {
     ])
 }
 
-fn affine_lapisan(st: LayerState) -> Affine {
+fn layer_affine(st: LayerState) -> Affine {
     Affine::translate((st.position[0] as f64, st.position[1] as f64))
         * Affine::rotate(st.rotation as f64)
         * Affine::scale(st.scale as f64)
@@ -295,7 +293,12 @@ fn aabb_layer(draw: &LayerDraw) -> Option<[f32; 4]> {
             max_x = max_x.max(p.x);
             max_y = max_y.max(p.y);
         }
-        [min_x as f32 - 2.0, min_y as f32 - 2.0, max_x as f32 + 2.0, max_y as f32 + 2.0]
+        [
+            min_x as f32 - 2.0,
+            min_y as f32 - 2.0,
+            max_x as f32 + 2.0,
+            max_y as f32 + 2.0,
+        ]
     };
 
     match &draw.kind {
@@ -335,24 +338,24 @@ fn aabb_layer(draw: &LayerDraw) -> Option<[f32; 4]> {
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
-            let mut ada = false;
+            let mut found = false;
             for child in children {
                 if let Some([x0, y0, x1, y1]) = aabb_layer(child) {
                     min_x = min_x.min(x0);
                     min_y = min_y.min(y0);
                     max_x = max_x.max(x1);
                     max_y = max_y.max(y1);
-                    ada = true;
+                    found = true;
                 }
             }
-            ada.then_some([min_x, min_y, max_x, max_y])
+            found.then_some([min_x, min_y, max_x, max_y])
         }
     }
 }
 
-fn hitung_region_efek(
+fn compute_effect_region(
     draw: &LayerDraw,
-    rencana: &RencanaEfek,
+    plan: &EffectPlan,
     canvas_w: u32,
     canvas_h: u32,
 ) -> [u32; 4] {
@@ -363,19 +366,19 @@ fn hitung_region_efek(
         return [0, 0, 0, 0];
     }
 
-    let mut k_maks = 0u32;
-    if let Some(r) = rencana.blur {
-        k_maks = k_maks.max(tap_gaussian(r));
+    let mut max_taps = 0u32;
+    if let Some(r) = plan.blur {
+        max_taps = max_taps.max(gaussian_taps(r));
     }
-    if let Some(g) = &rencana.glow {
-        k_maks = k_maks.max(tap_gaussian(g.radius));
+    if let Some(g) = &plan.glow {
+        max_taps = max_taps.max(gaussian_taps(g.radius));
     }
-    let mut pad_l = k_maks as f32;
-    let mut pad_r = k_maks as f32;
-    let mut pad_t = k_maks as f32;
-    let mut pad_b = k_maks as f32;
-    if let Some(sh) = &rencana.shadow {
-        let ks = tap_gaussian(sh.radius) as f32;
+    let mut pad_l = max_taps as f32;
+    let mut pad_r = max_taps as f32;
+    let mut pad_t = max_taps as f32;
+    let mut pad_b = max_taps as f32;
+    if let Some(sh) = &plan.shadow {
+        let ks = gaussian_taps(sh.radius) as f32;
         pad_l = pad_l.max(ks + (-sh.offset[0]).max(0.0));
         pad_r = pad_r.max(ks + sh.offset[0].max(0.0));
         pad_t = pad_t.max(ks + (-sh.offset[1]).max(0.0));
@@ -393,38 +396,38 @@ fn hitung_region_efek(
     }
 }
 
-/// Evaluasi murni CPU: scene + waktu → [`BuiltFrame`] berurutan z-order.
+/// Evaluates `scene` at timestamp `t` into a z-ordered [`BuiltFrame`].
 pub fn build_frame(
     scene: &Scene,
     t: f64,
-    teks: &mut TextEngine,
+    text_engine: &mut TextEngine,
 ) -> Result<BuiltFrame, RenderError> {
-    let mut images = ImageCache::baru();
-    build_frame_with_cache(scene, t, teks, &mut images)
+    let mut images = ImageCache::new();
+    build_frame_with_cache(scene, t, text_engine, &mut images)
 }
 
-/// Sama seperti [`build_frame`], memakai ulang `ImageCache` antar frame.
+/// Evaluates `scene` at timestamp `t`, reusing `images` across frames.
 pub fn build_frame_with_cache(
     scene: &Scene,
     t: f64,
-    teks: &mut TextEngine,
+    text_engine: &mut TextEngine,
     images: &mut ImageCache,
 ) -> Result<BuiltFrame, RenderError> {
     let bg = parse_color_hex(&scene.background)
-        .map_err(|e| RenderError(format!("background tidak sah: {e}")))?
+        .map_err(|e| RenderError(format!("invalid background color: {e}")))?
         .to_array();
 
     let mut items: Vec<FrameItem> = Vec::new();
     let mut run_layers: Vec<LayerDraw> = Vec::new();
 
-    kumpulkan_lapisan(
+    collect_layers(
         &scene.layers,
         Affine::IDENTITY,
         1.0,
         t,
         scene.width,
         scene.height,
-        teks,
+        text_engine,
         images,
         &mut run_layers,
         &mut items,
@@ -438,20 +441,20 @@ pub fn build_frame_with_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bangun_draw_leaf(
+fn build_leaf_draw(
     layer: &Layer,
     st: LayerState,
     parent_xform: Affine,
     eff_opacity: f32,
     t: f64,
-    teks: &mut TextEngine,
+    text_engine: &mut TextEngine,
     images: &mut ImageCache,
 ) -> Result<Option<LayerDraw>, RenderError> {
-    let world_xform = parent_xform * affine_lapisan(st);
+    let world_xform = parent_xform * layer_affine(st);
     let kind = match &layer.shape {
         scene_core::Shape::Rect { width, height, radius, fill } => {
             let color = parse_color_hex(fill)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?
                 .to_array();
             DrawKind::Rect {
                 width: *width,
@@ -462,7 +465,7 @@ fn bangun_draw_leaf(
         }
         scene_core::Shape::Circle { radius, fill } => {
             let color = parse_color_hex(fill)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?
                 .to_array();
             DrawKind::Circle { radius: *radius, color }
         }
@@ -480,10 +483,10 @@ fn bangun_draw_leaf(
             fallback_fonts,
         } => {
             let color = parse_color_hex(fill)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?
                 .to_array();
-            let layout = teks
-                .layout_teks(&TextSpec {
+            let layout = text_engine
+                .layout_text(&TextSpec {
                     font,
                     content,
                     size: *size,
@@ -495,7 +498,7 @@ fn bangun_draw_leaf(
                     font_weight: *font_weight,
                     fallback_fonts,
                 })
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?;
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?;
             if layout.runs.is_empty() {
                 return Ok(None);
             }
@@ -517,10 +520,10 @@ fn bangun_draw_leaf(
             seed,
         } => {
             let cs = parse_color_hex(color_start)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?
                 .to_array();
             let ce = parse_color_hex(color_end)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?
                 .to_array();
             let spec = ParticleSpec {
                 rate: *rate,
@@ -537,34 +540,38 @@ fn bangun_draw_leaf(
                 softness: *softness,
                 seed: *seed,
             };
-            let mut partikel_out = Vec::new();
-            for p in sampel_partikel_jejak(&spec, |bt| layer.position.sample(bt, [0.0, 0.0]), t) {
-                let u = p.ukuran * st.scale;
-                if u <= 0.0 || p.warna[3] <= 0.0 {
+            let mut particle_out = Vec::new();
+            for p in sample_particles_with_trail(
+                &spec,
+                |bt| layer.position.sample(bt, [0.0, 0.0]),
+                t,
+            ) {
+                let radius = p.size * st.scale;
+                if radius <= 0.0 || p.color[3] <= 0.0 {
                     continue;
                 }
-                let soft = p.kelembutan * u * 0.5;
-                partikel_out.push(PartikelDraw {
+                let soft = p.softness * radius * 0.5;
+                particle_out.push(ParticleDraw {
                     pos: p.pos,
-                    radius: u,
+                    radius,
                     softness: soft,
-                    color: [p.warna[0], p.warna[1], p.warna[2], p.warna[3] * eff_opacity],
+                    color: [p.color[0], p.color[1], p.color[2], p.color[3] * eff_opacity],
                 });
             }
-            if partikel_out.is_empty() {
+            if particle_out.is_empty() {
                 return Ok(None);
             }
-            // Posisi partikel sudah dalam ruang parent (emitter.position dievaluasi per birth_t).
+            // Particle positions are already in parent space (emitter.position sampled at birth_t).
             return Ok(Some(LayerDraw {
                 transform: parent_xform,
                 opacity: eff_opacity,
-                kind: DrawKind::Particles { items: partikel_out },
+                kind: DrawKind::Particles { items: particle_out },
             }));
         }
         scene_core::Shape::Image { src, width, height, radius } => {
             let img = images
-                .muat_png(src)
-                .map_err(|e| RenderError(format!("lapisan '{}': {e}", layer.id)))?;
+                .load_png(src)
+                .map_err(|e| RenderError(format!("layer '{}': {e}", layer.id)))?;
             let w = width.unwrap_or(img.width as f32);
             let h = height.unwrap_or(img.height as f32);
             DrawKind::Image {
@@ -576,7 +583,15 @@ fn bangun_draw_leaf(
         }
         scene_core::Shape::Group { children } => {
             let mut flat = Vec::new();
-            kumpulkan_anak_grup(children, world_xform, eff_opacity, t, teks, images, &mut flat)?;
+            collect_group_children(
+                children,
+                world_xform,
+                eff_opacity,
+                t,
+                text_engine,
+                images,
+                &mut flat,
+            )?;
             if flat.is_empty() {
                 return Ok(None);
             }
@@ -595,17 +610,17 @@ fn bangun_draw_leaf(
     }))
 }
 
-fn kumpulkan_anak_grup(
+fn collect_group_children(
     layers: &[Layer],
     parent_xform: Affine,
     parent_opacity: f32,
     t: f64,
-    teks: &mut TextEngine,
+    text_engine: &mut TextEngine,
     images: &mut ImageCache,
     out: &mut Vec<LayerDraw>,
 ) -> Result<(), RenderError> {
     for layer in layers {
-        if !layer.aktif_pada(t) {
+        if !layer.is_active_at(t) {
             continue;
         }
         let st = layer.sample(t);
@@ -613,7 +628,15 @@ fn kumpulkan_anak_grup(
         if eff_opacity <= 0.0 || st.scale <= 0.0 {
             continue;
         }
-        if let Some(d) = bangun_draw_leaf(layer, st, parent_xform, eff_opacity, t, teks, images)? {
+        if let Some(d) = build_leaf_draw(
+            layer,
+            st,
+            parent_xform,
+            eff_opacity,
+            t,
+            text_engine,
+            images,
+        )? {
             out.push(d);
         }
     }
@@ -621,20 +644,20 @@ fn kumpulkan_anak_grup(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn kumpulkan_lapisan(
+fn collect_layers(
     layers: &[Layer],
     parent_xform: Affine,
     parent_opacity: f32,
     t: f64,
     canvas_w: u32,
     canvas_h: u32,
-    teks: &mut TextEngine,
+    text_engine: &mut TextEngine,
     images: &mut ImageCache,
     run_layers: &mut Vec<LayerDraw>,
     items: &mut Vec<FrameItem>,
 ) -> Result<(), RenderError> {
     for layer in layers {
-        if !layer.aktif_pada(t) {
+        if !layer.is_active_at(t) {
             continue;
         }
         let st = layer.sample(t);
@@ -643,21 +666,21 @@ fn kumpulkan_lapisan(
             continue;
         }
 
-        let rencana = rencana_efek(&layer.effects, t, &layer.id)?;
+        let plan = resolve_effect_plan(&layer.effects, t, &layer.id)?;
 
-        // Grup tanpa efek aktif: ratakan anak-anaknya langsung ke aliran z-order
-        // sehingga anak di dalam grup tetap bisa memiliki `effects` sendiri.
+        // Groups without active effects flatten directly into the z-order stream so
+        // individual child layers can still run their own post-processing effects.
         if let scene_core::Shape::Group { children } = &layer.shape {
-            if rencana.kosong() {
-                let group_xform = parent_xform * affine_lapisan(st);
-                kumpulkan_lapisan(
+            if plan.is_empty() {
+                let group_xform = parent_xform * layer_affine(st);
+                collect_layers(
                     children,
                     group_xform,
                     eff_opacity,
                     t,
                     canvas_w,
                     canvas_h,
-                    teks,
+                    text_engine,
                     images,
                     run_layers,
                     items,
@@ -666,27 +689,35 @@ fn kumpulkan_lapisan(
             }
         }
 
-        let Some(draw) = bangun_draw_leaf(layer, st, parent_xform, eff_opacity, t, teks, images)?
+        let Some(draw) = build_leaf_draw(
+            layer,
+            st,
+            parent_xform,
+            eff_opacity,
+            t,
+            text_engine,
+            images,
+        )?
         else {
             continue;
         };
 
-        if rencana.kosong() {
+        if plan.is_empty() {
             run_layers.push(draw);
         } else {
             if !run_layers.is_empty() {
                 items.push(FrameItem::Run { layers: std::mem::take(run_layers) });
             }
-            let region = hitung_region_efek(&draw, &rencana, canvas_w, canvas_h);
+            let region = compute_effect_region(&draw, &plan, canvas_w, canvas_h);
             if region[2] > region[0] && region[3] > region[1] {
-                items.push(FrameItem::Efek { layer: draw, rencana, region });
+                items.push(FrameItem::Effect { layer: draw, plan, region });
             }
         }
     }
     Ok(())
 }
 
-/// Kodekan satu [`LayerDraw`] menjadi primitif vektor tajam pada [`vello::Scene`].
+/// Encodes a [`LayerDraw`] into vector primitives on `vello_scene`.
 pub(crate) fn encode_layer_draw(vello_scene: &mut vello::Scene, draw: &LayerDraw) {
     let affine = draw.transform;
     let opacity = draw.opacity;
@@ -699,16 +730,16 @@ pub(crate) fn encode_layer_draw(vello_scene: &mut vello::Scene, draw: &LayerDraw
                 (height * 0.5) as f64,
                 *radius as f64,
             );
-            let brush = warna_peniko([color[0], color[1], color[2], color[3] * opacity]);
+            let brush = to_peniko_color([color[0], color[1], color[2], color[3] * opacity]);
             vello_scene.fill(Fill::NonZero, affine, brush, None, &rect);
         }
         DrawKind::Circle { radius, color } => {
             let circle = Circle::new((0.0, 0.0), *radius as f64);
-            let brush = warna_peniko([color[0], color[1], color[2], color[3] * opacity]);
+            let brush = to_peniko_color([color[0], color[1], color[2], color[3] * opacity]);
             vello_scene.fill(Fill::NonZero, affine, brush, None, &circle);
         }
         DrawKind::Text { layout, color } => {
-            let brush = warna_peniko([color[0], color[1], color[2], color[3] * opacity]);
+            let brush = to_peniko_color([color[0], color[1], color[2], color[3] * opacity]);
             for run in &layout.runs {
                 vello_scene
                     .draw_glyphs(&run.font)
@@ -732,17 +763,23 @@ pub(crate) fn encode_layer_draw(vello_scene: &mut vello::Scene, draw: &LayerDraw
                 let circle = Circle::new((0.0, 0.0), r_total as f64);
                 let xform = affine * Affine::translate((p.pos[0] as f64, p.pos[1] as f64));
                 if p.softness > 0.05 {
-                    let c_inti = warna_peniko(p.color);
-                    let c_tepi = warna_peniko([p.color[0], p.color[1], p.color[2], 0.0]);
-                    let stop_inti = (p.radius / r_total).clamp(0.0, 0.99);
+                    let core = to_peniko_color(p.color);
+                    let edge = to_peniko_color([p.color[0], p.color[1], p.color[2], 0.0]);
+                    let core_stop = (p.radius / r_total).clamp(0.0, 0.99);
                     let grad = Gradient::new_radial((0.0, 0.0), r_total).with_stops([
-                        (0.0f32, c_inti),
-                        (stop_inti, c_inti),
-                        (1.0f32, c_tepi),
+                        (0.0f32, core),
+                        (core_stop, core),
+                        (1.0f32, edge),
                     ]);
                     vello_scene.fill(Fill::NonZero, xform, &grad, None, &circle);
                 } else {
-                    vello_scene.fill(Fill::NonZero, xform, warna_peniko(p.color), None, &circle);
+                    vello_scene.fill(
+                        Fill::NonZero,
+                        xform,
+                        to_peniko_color(p.color),
+                        None,
+                        &circle,
+                    );
                 }
             }
         }
@@ -776,9 +813,13 @@ pub(crate) fn encode_layer_draw(vello_scene: &mut vello::Scene, draw: &LayerDraw
     }
 }
 
-/// Hitung jumlah total primitif gambar (bentuk / glyph / partikel / gambar) pada waktu `t`.
-pub fn draw_count_at(scene: &Scene, t: f64, teks: &mut TextEngine) -> Result<usize, RenderError> {
-    let built = build_frame(scene, t, teks)?;
+/// Counts the total number of drawable primitives (shapes, glyphs, particles, images) at time `t`.
+pub fn draw_count_at(
+    scene: &Scene,
+    t: f64,
+    text_engine: &mut TextEngine,
+) -> Result<usize, RenderError> {
+    let built = build_frame(scene, t, text_engine)?;
     fn count_layer(l: &LayerDraw) -> usize {
         match &l.kind {
             DrawKind::Rect { .. } | DrawKind::Circle { .. } | DrawKind::Image { .. } => 1,
@@ -792,7 +833,7 @@ pub fn draw_count_at(scene: &Scene, t: f64, teks: &mut TextEngine) -> Result<usi
         .iter()
         .map(|it| match it {
             FrameItem::Run { layers } => layers.iter().map(count_layer).sum(),
-            FrameItem::Efek { layer, .. } => count_layer(layer),
+            FrameItem::Effect { layer, .. } => count_layer(layer),
         })
         .sum();
     Ok(total)

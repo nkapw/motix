@@ -1,6 +1,6 @@
-//! motion-encode — menulis frame RGBA mentah (+ opsional audio AAC) menjadi
-//! MP4 melalui pipa ffmpeg, dengan pilihan encoder perangkat lunak (`libx264`)
-//! maupun akselerasi hardware (`VideoToolbox` / `NVENC` / `VAAPI`) + fallback.
+//! Raw RGBA frame (+ optional AAC audio) MP4 encoder piped to `ffmpeg`,
+//! supporting software (`libx264`) and platform hardware encoders
+//! (`VideoToolbox` / `NVENC` / `VAAPI`) with automatic fallback.
 
 pub mod audio;
 
@@ -10,20 +10,20 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
-/// Pilihan mode encoder video H.264.
+/// H.264 video encoder selection mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncoderMode {
-    /// Encoder software `libx264` (paling portabel, selalu tersedia).
+    /// Software encoder (`libx264`): most portable and always available.
     #[default]
     Software,
-    /// Encoder hardware platform (`h264_videotoolbox` di macOS, `h264_nvenc`/`h264_vaapi`
-    /// di Linux/Windows), gagal bila tidak tersedia.
+    /// Platform hardware encoder (`h264_videotoolbox` on macOS,
+    /// `h264_nvenc`/`h264_vaapi`/`h264_qsv`/`h264_amf` elsewhere); fails if unavailable.
     Hardware,
-    /// Coba encoder hardware platform lebih dulu, fallback otomatis ke `libx264`.
+    /// Attempts a platform hardware encoder first, falling back to `libx264`.
     HardwareWithFallback,
 }
 
-/// Galat encoding dengan pesan ramah agen.
+/// Encoding error with an actionable diagnostic message.
 #[derive(Debug)]
 pub struct EncodeError(pub String);
 
@@ -35,48 +35,49 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-/// Penulis video: buka pipa ffmpeg sekali, dorong frame lewat antrean asinkron,
-/// tutup rapi lewat [`finish`].
+/// Streaming MP4 writer backed by a bounded asynchronous queue into `ffmpeg`.
+///
+/// Call [`Self::finish`] to flush pending frames and finalize the MP4 `moov` atom.
 pub struct Mp4Writer {
     child: Option<Child>,
     tx: Option<SyncSender<Vec<u8>>>,
     writer_handle: Option<JoinHandle<Result<(), String>>>,
     stderr_handle: Option<JoinHandle<String>>,
     temp_audio_wav: Option<PathBuf>,
-    codec_terpakai: &'static str,
+    active_codec: &'static str,
     width: u32,
     height: u32,
     frame_bytes: usize,
 }
 
-/// Pilih nama encoder video ffmpeg berdasarkan platform & ketersediaan.
-pub fn pilih_codec_video(mode: EncoderMode) -> Result<&'static str, EncodeError> {
+/// Selects an `ffmpeg` H.264 video codec name based on platform and availability.
+pub fn select_video_codec(mode: EncoderMode) -> Result<&'static str, EncodeError> {
     if mode == EncoderMode::Software {
         return Ok("libx264");
     }
-    let kandidat: &[&'static str] = if cfg!(target_os = "macos") {
+    let candidates: &[&'static str] = if cfg!(target_os = "macos") {
         &["h264_videotoolbox"]
     } else if cfg!(target_os = "windows") {
         &["h264_nvenc", "h264_qsv", "h264_amf"]
     } else {
         &["h264_nvenc", "h264_vaapi"]
     };
-    let daftar = daftar_encoder_ffmpeg();
-    for &c in kandidat {
-        if daftar.contains(c) {
+    let encoders = list_ffmpeg_encoders();
+    for &c in candidates {
+        if encoders.contains(c) {
             return Ok(c);
         }
     }
     match mode {
         EncoderMode::Hardware => Err(EncodeError(format!(
-            "encoder hardware ({}) tidak tersedia pada ffmpeg di mesin ini. Gunakan `--encoder sw` atau `--encoder auto`",
-            kandidat.join("/")
+            "hardware encoder ({}) is not available in this ffmpeg build. Use `--encoder sw` or `--encoder auto`",
+            candidates.join("/")
         ))),
         EncoderMode::HardwareWithFallback | EncoderMode::Software => Ok("libx264"),
     }
 }
 
-fn daftar_encoder_ffmpeg() -> String {
+fn list_ffmpeg_encoders() -> String {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
@@ -87,13 +88,13 @@ fn daftar_encoder_ffmpeg() -> String {
 }
 
 impl Mp4Writer {
-    /// Buka pipa ke ffmpeg dengan encoder default (`libx264`) tanpa audio.
+    /// Opens an `ffmpeg` pipe using the default software encoder (`libx264`) without audio.
     pub fn create(path: &str, width: u32, height: u32, fps: u32) -> Result<Self, EncodeError> {
         Self::create_with_options(path, width, height, fps, EncoderMode::Software, None)
     }
 
-    /// Buka pipa ke ffmpeg dengan pilihan `EncoderMode` dan file WAV audio opsional
-    /// untuk di-mux menjadi AAC 192 kbps.
+    /// Opens an `ffmpeg` pipe with the chosen [`EncoderMode`] and an optional temporary
+    /// WAV file to be muxed as 192 kbps AAC (and deleted on [`Self::finish`] or `Drop`).
     pub fn create_with_options(
         path: &str,
         width: u32,
@@ -104,19 +105,19 @@ impl Mp4Writer {
     ) -> Result<Self, EncodeError> {
         if width == 0 || height == 0 || fps == 0 {
             return Err(EncodeError(format!(
-                "parameter video tidak sah: {width}x{height} @{fps}fps (harus > 0)"
+                "invalid video parameters: {width}x{height} @{fps}fps (must be > 0)"
             )));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(EncodeError(format!(
-                "ukuran video {width}x{height} harus genap untuk codec h264 yuv420p. \
-                 Bulatkan width dan height ke bilangan genap (mis. {}x{})",
+                "video dimensions {width}x{height} must be even for H.264 yuv420p. \
+                 Round width and height to even numbers (e.g. {}x{})",
                 width + (width % 2),
                 height + (height % 2)
             )));
         }
 
-        let codec = pilih_codec_video(mode)?;
+        let codec = select_video_codec(mode)?;
         let frame_bytes = (width as usize) * (height as usize) * 4;
         let size_arg = format!("{width}x{height}");
         let fps_arg = format!("{fps}");
@@ -171,7 +172,7 @@ impl Mp4Writer {
             .spawn()
             .map_err(|e| {
                 EncodeError(format!(
-                    "gagal menjalankan ffmpeg ({e}). Pastikan ffmpeg terpasang: \
+                    "failed to spawn ffmpeg ({e}). Ensure ffmpeg is installed: \
                      Debian/Ubuntu `apt install ffmpeg`, macOS `brew install ffmpeg`"
                 ))
             })?;
@@ -179,18 +180,18 @@ impl Mp4Writer {
         let mut stdin = child
             .stdin
             .take()
-            .expect("stdin ffmpeg dipiped saat create()");
+            .expect("ffmpeg stdin was configured as piped");
         let mut stderr = child
             .stderr
             .take()
-            .expect("stderr ffmpeg dipiped saat create()");
+            .expect("ffmpeg stderr was configured as piped");
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let writer_handle = thread::spawn(move || -> Result<(), String> {
             while let Ok(frame) = rx.recv() {
                 stdin
                     .write_all(&frame)
-                    .map_err(|e| format!("gagal menulis ke pipa ffmpeg: {e}"))?;
+                    .map_err(|e| format!("failed to write frame to ffmpeg pipe: {e}"))?;
             }
             let _ = stdin.flush();
             Ok(())
@@ -208,46 +209,46 @@ impl Mp4Writer {
             writer_handle: Some(writer_handle),
             stderr_handle: Some(stderr_handle),
             temp_audio_wav: audio_wav,
-            codec_terpakai: codec,
+            active_codec: codec,
             width,
             height,
             frame_bytes,
         })
     }
 
-    /// Nama codec video yang aktif (`libx264`, `h264_videotoolbox`, dll.).
+    /// Returns the active video codec name (e.g. `libx264`, `h264_videotoolbox`).
     pub fn codec(&self) -> &'static str {
-        self.codec_terpakai
+        self.active_codec
     }
 
-    /// Dorong satu frame RGBA (salinan slice).
+    /// Enqueues a single RGBA frame by copying the slice.
     pub fn push_frame(&mut self, rgba: &[u8]) -> Result<(), EncodeError> {
-        self.cek_ukuran(rgba.len())?;
+        self.validate_frame_size(rgba.len())?;
         self.push_frame_owned(rgba.to_vec())
     }
 
-    /// Dorong satu frame RGBA milik sendiri tanpa salinan ekstra.
+    /// Enqueues an owned RGBA frame buffer without an extra copy.
     pub fn push_frame_owned(&mut self, rgba: Vec<u8>) -> Result<(), EncodeError> {
-        self.cek_ukuran(rgba.len())?;
+        self.validate_frame_size(rgba.len())?;
         let tx = self
             .tx
             .as_ref()
-            .ok_or_else(|| EncodeError("pipa ffmpeg sudah ditutup".to_string()))?;
+            .ok_or_else(|| EncodeError("ffmpeg pipe is already closed".to_string()))?;
         if tx.send(rgba).is_err() {
-            return Err(self.kumpulkan_galat_ffmpeg("pipa ffmpeg tertutup lebih awal"));
+            return Err(self.collect_ffmpeg_error("ffmpeg pipe closed unexpectedly"));
         }
         Ok(())
     }
 
-    /// Tutup pipa dan tunggu ffmpeg menulis moov atom.
+    /// Closes the pipe, waits for `ffmpeg` to finalize the MP4, and cleans up temp audio.
     pub fn finish(mut self) -> Result<(), EncodeError> {
         drop(self.tx.take());
 
-        let tulis_err = match self.writer_handle.take() {
+        let write_err = match self.writer_handle.take() {
             Some(h) => match h.join() {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(e),
-                Err(_) => Some("thread penulis ffmpeg panic".to_string()),
+                Err(_) => Some("ffmpeg writer thread panicked".to_string()),
             },
             None => None,
         };
@@ -255,7 +256,7 @@ impl Mp4Writer {
         let status = match self.child.take() {
             Some(mut c) => c
                 .wait()
-                .map_err(|e| EncodeError(format!("gagal menunggu ffmpeg selesai: {e}")))?,
+                .map_err(|e| EncodeError(format!("failed waiting for ffmpeg exit: {e}")))?,
             None => return Ok(()),
         };
 
@@ -270,30 +271,30 @@ impl Mp4Writer {
         }
 
         if !status.success() {
-            return Err(EncodeError(format_galat_ffmpeg(
-                &format!("ffmpeg keluar dengan status gagal ({status})"),
+            return Err(EncodeError(format_ffmpeg_error(
+                &format!("ffmpeg exited with failure status ({status})"),
                 &stderr_msg,
             )));
         }
-        if let Some(e) = tulis_err {
-            return Err(EncodeError(format_galat_ffmpeg(&e, &stderr_msg)));
+        if let Some(e) = write_err {
+            return Err(EncodeError(format_ffmpeg_error(&e, &stderr_msg)));
         }
         Ok(())
     }
 
-    fn cek_ukuran(&self, len: usize) -> Result<(), EncodeError> {
+    fn validate_frame_size(&self, len: usize) -> Result<(), EncodeError> {
         if len != self.frame_bytes {
             return Err(EncodeError(format!(
-                "ukuran frame tidak cocok: dapat {len} byte, harus {} byte ({}x{} piksel RGBA)",
+                "frame size mismatch: got {len} bytes, expected {} bytes ({}x{} RGBA)",
                 self.frame_bytes, self.width, self.height
             )));
         }
         Ok(())
     }
 
-    fn kumpulkan_galat_ffmpeg(&mut self, konteks: &str) -> EncodeError {
+    fn collect_ffmpeg_error(&mut self, context: &str) -> EncodeError {
         drop(self.tx.take());
-        let tulis_err = self
+        let write_err = self
             .writer_handle
             .take()
             .and_then(|h| h.join().ok())
@@ -306,22 +307,22 @@ impl Mp4Writer {
             .take()
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        let dasar = tulis_err.as_deref().unwrap_or(konteks);
-        EncodeError(format_galat_ffmpeg(dasar, &stderr_msg))
+        let base = write_err.as_deref().unwrap_or(context);
+        EncodeError(format_ffmpeg_error(base, &stderr_msg))
     }
 }
 
-fn format_galat_ffmpeg(dasar: &str, stderr: &str) -> String {
-    let ringkas = stderr
+fn format_ffmpeg_error(base: &str, stderr: &str) -> String {
+    let summary = stderr
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .map(str::trim)
         .unwrap_or("");
-    if ringkas.is_empty() {
-        dasar.to_string()
+    if summary.is_empty() {
+        base.to_string()
     } else {
-        format!("{dasar}: {ringkas}")
+        format!("{base}: {summary}")
     }
 }
 
@@ -348,31 +349,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dimensi_ganjil_ditolak_sebelum_spawn_ffmpeg() {
-        let err = Mp4Writer::create("/tmp/tidak-dipakai.mp4", 321, 180, 30)
+    fn rejects_odd_dimensions_before_spawning_ffmpeg() {
+        let err = Mp4Writer::create("/tmp/unused.mp4", 321, 180, 30)
             .err()
-            .expect("dimensi ganjil wajib ditolak");
-        assert!(err.0.contains("genap"), "pesan: {}", err.0);
+            .expect("odd dimensions must be rejected");
+        assert!(err.0.contains("even"), "error: {}", err.0);
     }
 
     #[test]
-    fn pilihan_encoder_software_dan_fallback_selalu_sah() {
-        assert_eq!(pilih_codec_video(EncoderMode::Software).unwrap(), "libx264");
-        let fb = pilih_codec_video(EncoderMode::HardwareWithFallback).unwrap();
+    fn software_and_fallback_codec_selection_succeeds() {
+        assert_eq!(select_video_codec(EncoderMode::Software).unwrap(), "libx264");
+        let fb = select_video_codec(EncoderMode::HardwareWithFallback).unwrap();
         assert!(!fb.is_empty());
     }
 
     #[test]
-    fn ukuran_frame_tidak_cocok_ditolak_sebelum_menulis() {
+    fn rejects_mismatched_frame_size_before_writing() {
         if Command::new("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let path = std::env::temp_dir()
-            .join(format!("motion-encode-test-{}.mp4", std::process::id()));
+            .join(format!("motix-encode-test-{}.mp4", std::process::id()));
         let path_str = path.to_string_lossy().into_owned();
         let mut w = Mp4Writer::create(&path_str, 8, 8, 30).unwrap();
-        let hasil = w.push_frame(&[0u8; 10]);
-        assert!(hasil.is_err());
+        let res = w.push_frame(&[0u8; 10]);
+        assert!(res.is_err());
         drop(w);
         let _ = std::fs::remove_file(&path);
     }

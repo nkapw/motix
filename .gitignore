@@ -1,11 +1,18 @@
-# Hasil build Rust
+# Rust build artifacts
 /target/
 
-# Keluaran render & pratinjau lokal
+# Local render outputs, scratch scenes, and helper scripts
+/output/
+/scenes/
+/scripts/
 *.mp4
 *.png
 
-# File sistem macOS / editor
+# Local agent context and progress notes
+context.md
+TODO.md
+
+# OS / editor files
 .DS_Store
 *.swp
 *~

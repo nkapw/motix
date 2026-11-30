@@ -1,12 +1,10 @@
-//! motion-text — pemrosesan teks 100% pure Rust dan bebas `unsafe`, didukung
-//! oleh **Parley** (shaping HarfRust, BiDi/RTL, Unicode line breaking UAX #14,
-//! perataan, metrik baris) dan **Swash** (introspeksi font, validasi, serta
-//! rasterisasi glyph outline/bitmap).
+//! Pure-Rust, `#![forbid(unsafe_code)]` text shaping, layout, and font
+//! introspection built on **Parley** (HarfRust shaping, BiDi/RTL, Unicode
+//! UAX #14 line breaking) and **Swash** (font validation and glyph rasterization).
 //!
-//! Hasil layout berupa [`TextLayout`] berisi [`TextRun`] berposisi eksak
-//! dalam koordinat teks-lokal (origin `(0, 0)` = **baseline baris pertama**
-//! pada jangkar lapisan, `y` ke bawah) yang langsung dirender sebagai vektor
-//! tajam oleh Vello di GPU pada skala/rotasi berapa pun.
+//! Layout output is a [`TextLayout`] containing [`TextRun`] items positioned in
+//! text-local coordinates where `(0, 0)` is the **first line's baseline** at the
+//! layer anchor (`y` pointing downward).
 
 #![forbid(unsafe_code)]
 
@@ -26,44 +24,44 @@ use std::sync::Arc;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::FontRef;
 
-/// Metrik vertikal font dalam piksel pada suatu ukuran em.
+/// Vertical font metrics in pixels at a given em size.
 #[derive(Debug, Clone, Copy)]
 pub struct TextMetrics {
-    /// Tinggi ascender (px, positif ke atas dari baseline).
+    /// Ascender height in pixels (positive above baseline).
     pub ascent: f32,
-    /// Descender (px, negatif di bawah baseline).
+    /// Descender depth in pixels (negative below baseline).
     pub descent: f32,
-    /// Jarak antar baris tambahan font.
+    /// Additional inter-line leading in pixels.
     pub line_gap: f32,
-    /// Jarak baseline-ke-baseline: `(ascent - descent + line_gap)`.
+    /// Baseline-to-baseline distance: `ascent - descent + line_gap`.
     pub line_height: f32,
-    /// Faktor font-unit → piksel.
+    /// Conversion factor from font design units to pixels.
     pub scale: f32,
 }
 
-/// Spesifikasi teks untuk layout — cermin field schema `"type": "text"`.
+/// Text layout specification mirroring the `"type": "text"` scene schema.
 pub struct TextSpec<'a> {
-    /// Path file font (sudah diresolusi terhadap file scene).
+    /// Resolved path to the primary `.ttf`/`.otf` font file.
     pub font: &'a str,
     pub content: &'a str,
-    /// Ukuran font dalam piksel (em size).
+    /// Font em size in pixels.
     pub size: f32,
     pub align: TextAlign,
-    /// Batas lebar baris (px); 0 = tanpa pembungkusan.
+    /// Maximum line width in pixels before wrapping; `0` disables wrapping.
     pub max_width: f32,
-    /// Arah dasar penulisan (auto / ltr / rtl).
+    /// Base writing direction (`auto`, `ltr`, or `rtl`).
     pub direction: TextDirection,
-    /// Jarak ekstra antar huruf dalam piksel (0 = bawaan).
+    /// Extra spacing between characters in pixels (`0` = default).
     pub letter_spacing: f32,
-    /// Pengali tinggi baris relatif terhadap metrik font (1.0 = bawaan).
+    /// Line-height multiplier relative to font metrics (`1.0` = default).
     pub line_height: f32,
-    /// Axis berat font variabel (`wght`, 100-900); opsional.
+    /// Optional variable font weight axis (`wght`, `1..=1000`).
     pub font_weight: Option<f32>,
-    /// Daftar path font cadangan berantai bila glyph tidak ada di font utama.
+    /// Ordered fallback font paths consulted when glyphs are missing in `font`.
     pub fallback_fonts: &'a [String],
 }
 
-/// Satu glyph terposisi dalam koordinat teks-lokal (origin = baseline baris 0).
+/// A positioned glyph in text-local coordinates (origin = baseline of line 0).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionedGlyph {
     pub id: u32,
@@ -71,7 +69,7 @@ pub struct PositionedGlyph {
     pub y: f32,
 }
 
-/// Satu run glyph berfont & ukuran sama, siap diteruskan ke `vello::Scene::draw_glyphs`.
+/// A run of glyphs sharing the same font and size, ready for `vello::Scene::draw_glyphs`.
 #[derive(Debug, Clone)]
 pub struct TextRun {
     pub font: FontData,
@@ -80,31 +78,30 @@ pub struct TextRun {
     pub glyphs: Vec<PositionedGlyph>,
 }
 
-/// Hasil layout lengkap dari Parley: seluruh run glyph + kotak batas lokal.
+/// Complete Parley layout output: positioned glyph runs and local bounding box.
 #[derive(Debug, Clone)]
 pub struct TextLayout {
     pub runs: Vec<TextRun>,
-    /// Kotak batas `[min_x, min_y, max_x, max_y]` dalam koordinat teks-lokal
-    /// relatif terhadap baseline baris pertama `(0, 0)`.
+    /// Bounding box `[min_x, min_y, max_x, max_y]` in text-local coordinates
+    /// relative to the first line's baseline `(0, 0)`.
     pub bounds: [f32; 4],
     pub line_count: usize,
 }
 
-/// Bitmap cakupan 8-bit satu glyph hasil rasterisasi CPU `swash`.
+/// 8-bit coverage bitmap for a single glyph rasterized on the CPU via `swash`.
 #[derive(Debug, Clone)]
 pub struct RasteredGlyph {
     pub width: u32,
     pub height: u32,
-    /// Cakupan 0-255, baris atas dulu.
+    /// Row-major coverage values (`0..=255`), top row first.
     pub pixels: Vec<u8>,
-    /// Offset pen → tepi kiri bitmap (px).
+    /// Horizontal offset from pen origin to bitmap left edge (pixels).
     pub left: f32,
-    /// Offset baseline → tepi atas bitmap (px; negatif = di atas baseline).
+    /// Vertical offset from baseline to bitmap top edge (pixels; negative = above baseline).
     pub top: f32,
 }
 
-/// Font TTF/OTF tervalidasi yang menyimpan data byte melalui [`peniko::FontData`]
-/// (`Blob<u8>` immutable berhitung referensi) — **100% safe Rust, nol `unsafe`**.
+/// Validated TTF/OTF font backed by reference-counted [`peniko::FontData`].
 #[derive(Clone)]
 pub struct FontFace {
     data: FontData,
@@ -115,44 +112,44 @@ pub struct FontFace {
 }
 
 impl FontFace {
-    /// Parse dan validasi font dari byte (indeks font 0) menggunakan `swash`.
-    pub fn dari_bytes(bytes: Vec<u8>) -> Result<Arc<Self>, String> {
+    /// Parses and validates font bytes (face index 0) using `swash`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>, String> {
         let font_ref = FontRef::from_index(&bytes, 0).ok_or_else(|| {
-            "font tidak sah. Pastikan file .ttf/.otf TrueType/OpenType dan tidak rusak".to_string()
+            "invalid font data. Provide a valid TrueType/OpenType (.ttf/.otf) file".to_string()
         })?;
         let metrics = font_ref.metrics(&[]);
         if metrics.units_per_em == 0 {
-            return Err("font tidak sah: units_per_em bernilai 0".to_string());
+            return Err("invalid font: units_per_em is 0".to_string());
         }
         let data = FontData::new(Blob::new(Arc::new(bytes)), 0);
         Ok(Arc::new(Self {
             data,
             units_per_em: metrics.units_per_em as f32,
             ascent: metrics.ascent,
-            // Konvensi swash: descent positif ke bawah; selaraskan ke konvensi negatif.
+            // Swash reports descent as positive downward; normalize to negative.
             descent: -metrics.descent.abs(),
             leading: metrics.leading,
         }))
     }
 
-    /// Muat font dari file. Pesan galat ramah agen: sebut path + penyebab.
-    pub fn dari_file(path: &str) -> Result<Arc<Self>, String> {
+    /// Loads and validates a font file from disk.
+    pub fn from_file(path: &str) -> Result<Arc<Self>, String> {
         let data = std::fs::read(path).map_err(|e| {
             format!(
-                "tidak bisa membaca font '{path}': {e}. Gunakan file .ttf/.otf \
-                 (path boleh relatif terhadap file scene JSON)"
+                "cannot read font '{path}': {e}. Provide a valid .ttf/.otf file \
+                 (relative paths resolve against the scene JSON file)"
             )
         })?;
-        Self::dari_bytes(data).map_err(|e| format!("font '{path}': {e}"))
+        Self::from_bytes(data).map_err(|e| format!("font '{path}': {e}"))
     }
 
-    /// Akses [`peniko::FontData`] untuk diteruskan langsung ke Vello/Parley.
+    /// Returns the underlying [`peniko::FontData`] for Vello/Parley.
     pub fn font_data(&self) -> &FontData {
         &self.data
     }
 
-    /// Metrik vertikal dalam piksel pada ukuran font tertentu.
-    pub fn metrik(&self, size: f32) -> TextMetrics {
+    /// Computes vertical font metrics in pixels at the given em size.
+    pub fn metrics(&self, size: f32) -> TextMetrics {
         let scale = size / self.units_per_em;
         let ascent = self.ascent * scale;
         let descent = self.descent * scale;
@@ -166,7 +163,7 @@ impl FontFace {
         }
     }
 
-    /// Petakan karakter Unicode ke glyph ID menggunakan tabel cmap `swash`.
+    /// Maps a Unicode scalar value to a glyph ID via the font's `cmap` table.
     pub fn glyph_id(&self, ch: char) -> Option<u16> {
         let font_ref = FontRef::from_index(self.data.data.as_ref(), self.data.index as usize)?;
         let gid = font_ref.charmap().map(ch);
@@ -179,11 +176,11 @@ struct RegisteredFont {
     family: String,
 }
 
-/// Mesin teks per-renderer berbasis **Parley** + **Swash**.
+/// Per-renderer text engine backed by **Parley** and **Swash**.
 ///
-/// Mengisolasi koleksi font (`system_fonts: false`, `shared: false`) agar
-/// hasil shaping & layout 100% deterministik lintas OS dan tidak pernah bocor
-/// ke font sistem yang berbeda antar mesin.
+/// Uses an isolated Fontique collection (`system_fonts: false`, `shared: false`)
+/// so shaping and layout are bit-deterministic across operating systems without
+/// leaking host system fonts.
 pub struct TextEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<[u8; 4]>,
@@ -194,12 +191,13 @@ pub struct TextEngine {
 
 impl Default for TextEngine {
     fn default() -> Self {
-        Self::baru()
+        Self::new()
     }
 }
 
 impl TextEngine {
-    pub fn baru() -> Self {
+    /// Creates a new isolated text engine with no system fonts loaded.
+    pub fn new() -> Self {
         let collection = Collection::new(CollectionOptions {
             shared: false,
             system_fonts: false,
@@ -216,19 +214,19 @@ impl TextEngine {
         }
     }
 
-    /// Muat (atau ambil dari cache) font berdasarkan path dan daftarkan ke
-    /// koleksi Parley dengan nama keluarga sintetis unik per file font.
+    /// Loads (or retrieves from cache) a font file and registers it under a
+    /// unique synthetic family name in the isolated Parley collection.
     pub fn font(&mut self, path: &str) -> Result<Arc<FontFace>, String> {
         if let Some(reg) = self.fonts.get(path) {
             return Ok(reg.face.clone());
         }
-        let face = FontFace::dari_file(path)?;
-        let family = format!("__motion_font_{}", self.next_family_id);
+        let face = FontFace::from_file(path)?;
+        let family = format!("__motix_font_{}", self.next_family_id);
         self.next_family_id += 1;
 
-        // Daftarkan tiap file font dengan nama keluarga unik + atribut normal
-        // agar file Bold/Italic yang ditunjuk eksplisit lewat path selalu dipilih
-        // persis apa adanya (tidak tertukar dengan file Regular berfamily sama).
+        // Register each file with a unique synthetic family and NORMAL style attributes
+        // so explicitly referenced Bold/Italic files are never conflated with Regular
+        // files sharing the same internal family name.
         let registered = self.font_cx.collection.register_fonts(
             face.font_data().data.clone(),
             Some(FontInfoOverride {
@@ -241,7 +239,7 @@ impl TextEngine {
         );
         if registered.is_empty() {
             return Err(format!(
-                "font '{path}': gagal mendaftarkan font ke Parley/Fontique"
+                "font '{path}': failed to register font with Parley/Fontique"
             ));
         }
 
@@ -252,31 +250,30 @@ impl TextEngine {
         Ok(face)
     }
 
-    /// Layout penuh via Parley (HarfRust shaping, BiDi/RTL, Unicode line breaking,
-    /// alignment, letter-spacing, line-height, variable weight, fallback font) →
-    /// [`TextLayout`] dengan origin `(0, 0)` pada baseline baris 0.
-    pub fn layout_teks(&mut self, spec: &TextSpec<'_>) -> Result<TextLayout, String> {
+    /// Shapes and lays out text via Parley, returning a [`TextLayout`] anchored
+    /// at `(0, 0)` on the first line's baseline.
+    pub fn layout_text(&mut self, spec: &TextSpec<'_>) -> Result<TextLayout, String> {
         let _face = self.font(spec.font)?;
-        let mut daftar_family = Vec::with_capacity(1 + spec.fallback_fonts.len());
-        daftar_family.push(
+        let mut families = Vec::with_capacity(1 + spec.fallback_fonts.len());
+        families.push(
             self.fonts
                 .get(spec.font)
-                .expect("font utama baru didaftarkan")
+                .expect("primary font was just registered")
                 .family
                 .clone(),
         );
         for fb in spec.fallback_fonts {
             let _ = self.font(fb)?;
-            daftar_family.push(
+            families.push(
                 self.fonts
                     .get(fb)
-                    .expect("fallback font baru didaftarkan")
+                    .expect("fallback font was just registered")
                     .family
                     .clone(),
             );
         }
 
-        let family_names: Vec<FontFamilyName<'_>> = daftar_family
+        let family_names: Vec<FontFamilyName<'_>> = families
             .iter()
             .map(|n| FontFamilyName::named(n.as_str()))
             .collect();
@@ -366,8 +363,9 @@ impl TextEngine {
         Ok(TextLayout { runs, bounds, line_count })
     }
 
-    /// Rasterisasi satu glyph di CPU menggunakan `swash` (cakupan 8-bit).
-    /// Mengembalikan `None` untuk glyph tanpa tinta (mis. spasi).
+    /// Rasterizes a single glyph on the CPU into an 8-bit coverage bitmap using `swash`.
+    ///
+    /// Returns `Ok(None)` for whitespace or glyphs with no outline ink.
     pub fn raster_glyph(
         &mut self,
         path: &str,
@@ -401,8 +399,8 @@ impl TextEngine {
         }))
     }
 
-    /// Jumlah font unik yang sudah dimuat ke cache engine ini.
-    pub fn jumlah_font_tercache(&self) -> usize {
+    /// Returns the number of distinct font files currently cached by this engine.
+    pub fn cached_font_count(&self) -> usize {
         self.fonts.len()
     }
 }
@@ -411,7 +409,7 @@ impl TextEngine {
 mod tests {
     use super::*;
 
-    fn font_contoh() -> String {
+    fn sample_font() -> String {
         concat!(
             std::env!("CARGO_MANIFEST_DIR"),
             "/../../examples/assets/DejaVuSans.ttf"
@@ -419,7 +417,7 @@ mod tests {
         .to_string()
     }
 
-    fn font_bold() -> String {
+    fn bold_font() -> String {
         concat!(
             std::env!("CARGO_MANIFEST_DIR"),
             "/../../examples/assets/DejaVuSans-Bold.ttf"
@@ -428,15 +426,21 @@ mod tests {
     }
 
     #[test]
-    fn metrik_line_height_konsisten() {
-        let f = FontFace::dari_file(&font_contoh()).unwrap();
-        let m = f.metrik(100.0);
+    fn metrics_line_height_scales_proportionally() {
+        let f = FontFace::from_file(&sample_font()).unwrap();
+        let m = f.metrics(100.0);
         assert!(m.line_height >= m.ascent - m.descent);
-        let m2 = f.metrik(50.0);
-        assert!((m.line_height / m2.line_height - 2.0).abs() < 1e-4, "proporsional");
+        let m2 = f.metrics(50.0);
+        assert!((m.line_height / m2.line_height - 2.0).abs() < 1e-4);
     }
 
-    fn spec<'a>(font: &'a str, content: &'a str, size: f32, align: TextAlign, max_width: f32) -> TextSpec<'a> {
+    fn make_spec<'a>(
+        font: &'a str,
+        content: &'a str,
+        size: f32,
+        align: TextAlign,
+        max_width: f32,
+    ) -> TextSpec<'a> {
         TextSpec {
             font,
             content,
@@ -452,63 +456,63 @@ mod tests {
     }
 
     #[test]
-    fn layout_teks_utuh_dan_jangkar_di_baseline_baris_pertama() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
+    fn layout_anchors_at_first_line_baseline() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
         let layout = eng
-            .layout_teks(&spec(&font, "Hai", 64.0, TextAlign::Left, 0.0))
+            .layout_text(&make_spec(&font, "Hey", 64.0, TextAlign::Left, 0.0))
             .unwrap();
         assert_eq!(layout.line_count, 1);
         let glyphs: Vec<_> = layout.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
-        assert_eq!(glyphs.len(), 3, "H-a-i = 3 glyph");
+        assert_eq!(glyphs.len(), 3);
         for g in &glyphs {
-            assert!(g.y.abs() < 1e-3, "baseline baris 0 harus y=0, dapat {}", g.y);
+            assert!(g.y.abs() < 1e-3, "line 0 baseline must be y=0, got {}", g.y);
         }
         assert!(layout.bounds[1] < 0.0);
         assert!(layout.bounds[2] > layout.bounds[0]);
     }
 
     #[test]
-    fn pembungkusan_max_width_memecah_baris() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
+    fn max_width_wraps_into_multiple_lines() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
         let layout = eng
-            .layout_teks(&spec(&font, "satu dua tiga empat", 40.0, TextAlign::Left, 140.0))
+            .layout_text(&make_spec(&font, "one two three four", 40.0, TextAlign::Left, 140.0))
             .unwrap();
         assert!(
             layout.line_count >= 2,
-            "harus terpecah >= 2 baris, dapat {}",
+            "expected >= 2 wrapped lines, got {}",
             layout.line_count
         );
     }
 
     #[test]
-    fn align_center_dan_right_relatif_terhadap_jangkar_x_nol() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
-        let kiri = eng
-            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Left, 0.0))
+    fn center_and_right_alignment_offset_relative_to_anchor() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
+        let left = eng
+            .layout_text(&make_spec(&font, "Test", 32.0, TextAlign::Left, 0.0))
             .unwrap();
-        let tengah = eng
-            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Center, 0.0))
+        let center = eng
+            .layout_text(&make_spec(&font, "Test", 32.0, TextAlign::Center, 0.0))
             .unwrap();
-        let kanan = eng
-            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Right, 0.0))
+        let right = eng
+            .layout_text(&make_spec(&font, "Test", 32.0, TextAlign::Right, 0.0))
             .unwrap();
 
-        let lebar = kiri.bounds[2] - kiri.bounds[0];
-        assert!((tengah.bounds[0] + lebar * 0.5).abs() < 1e-3);
-        assert!((tengah.bounds[2] - lebar * 0.5).abs() < 1e-3);
-        assert!((kanan.bounds[0] + lebar).abs() < 1e-3);
-        assert!(kanan.bounds[2].abs() < 1e-3);
+        let width = left.bounds[2] - left.bounds[0];
+        assert!((center.bounds[0] + width * 0.5).abs() < 1e-3);
+        assert!((center.bounds[2] - width * 0.5).abs() < 1e-3);
+        assert!((right.bounds[0] + width).abs() < 1e-3);
+        assert!(right.bounds[2].abs() < 1e-3);
     }
 
     #[test]
-    fn baris_kedua_turun_sebesar_line_height() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
+    fn second_line_advances_downward_by_line_height() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
         let layout = eng
-            .layout_teks(&spec(&font, "satu\ndua", 32.0, TextAlign::Left, 0.0))
+            .layout_text(&make_spec(&font, "one\ntwo", 32.0, TextAlign::Left, 0.0))
             .unwrap();
         assert_eq!(layout.line_count, 2);
         let y_vals: Vec<f32> = layout
@@ -521,15 +525,15 @@ mod tests {
     }
 
     #[test]
-    fn regular_dan_bold_berkeluarga_sama_tetap_dibedakan() {
-        let mut eng = TextEngine::baru();
-        let reg = font_contoh();
-        let bold = font_bold();
+    fn regular_and_bold_with_same_internal_family_remain_distinct() {
+        let mut eng = TextEngine::new();
+        let reg = sample_font();
+        let bold = bold_font();
         let l_reg = eng
-            .layout_teks(&spec(&reg, "Halo", 48.0, TextAlign::Left, 0.0))
+            .layout_text(&make_spec(&reg, "Hello", 48.0, TextAlign::Left, 0.0))
             .unwrap();
         let l_bold = eng
-            .layout_teks(&spec(&bold, "Halo", 48.0, TextAlign::Left, 0.0))
+            .layout_text(&make_spec(&bold, "Hello", 48.0, TextAlign::Left, 0.0))
             .unwrap();
         assert_ne!(
             l_reg.runs[0].font.data.as_ref().len(),
@@ -539,48 +543,47 @@ mod tests {
     }
 
     #[test]
-    fn letter_spacing_line_height_rtl_dan_fallback_bekerja() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
-        let fb = vec![font_bold()];
+    fn supports_letter_spacing_line_height_rtl_and_fallback_fonts() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
+        let fb = vec![bold_font()];
 
-        let rapat = eng
-            .layout_teks(&spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0))
+        let tight = eng
+            .layout_text(&make_spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0))
             .unwrap();
-        let renggang = eng
-            .layout_teks(&TextSpec {
+        let wide = eng
+            .layout_text(&TextSpec {
                 letter_spacing: 10.0,
                 fallback_fonts: &fb,
-                ..spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0)
+                ..make_spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0)
             })
             .unwrap();
         assert!(
-            renggang.bounds[2] > rapat.bounds[2] + 20.0,
-            "letter_spacing harus memperlebar teks: {} vs {}",
-            renggang.bounds[2],
-            rapat.bounds[2]
+            wide.bounds[2] > tight.bounds[2] + 20.0,
+            "letter_spacing should widen text: {} vs {}",
+            wide.bounds[2],
+            tight.bounds[2]
         );
 
         let lh_1 = eng
-            .layout_teks(&spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0))
+            .layout_text(&make_spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0))
             .unwrap();
         let lh_2 = eng
-            .layout_teks(&TextSpec {
+            .layout_text(&TextSpec {
                 line_height: 2.0,
-                ..spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0)
+                ..make_spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0)
             })
             .unwrap();
         assert!(
             lh_2.bounds[3] > lh_1.bounds[3] + 20.0,
-            "line_height 2.0 harus menambah tinggi blok baris"
+            "line_height 2.0 should increase block height"
         );
 
-        // RTL eksplisit + font_weight tetap menghasilkan layout valid.
         let rtl = eng
-            .layout_teks(&TextSpec {
+            .layout_text(&TextSpec {
                 direction: TextDirection::Rtl,
                 font_weight: Some(700.0),
-                ..spec(&font, "مرحبا 123", 36.0, TextAlign::Right, 0.0)
+                ..make_spec(&font, "مرحبا 123", 36.0, TextAlign::Right, 0.0)
             })
             .unwrap();
         assert_eq!(rtl.line_count, 1);
@@ -588,16 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn layout_deterministik_antar_engine() {
-        let buat = |eng: &mut TextEngine| {
-            let font = font_contoh();
-            eng.layout_teks(&spec(&font, "Halo Dunia! 123", 48.0, TextAlign::Center, 400.0))
+    fn layout_is_deterministic_across_engines() {
+        let run = |eng: &mut TextEngine| {
+            let font = sample_font();
+            eng.layout_text(&make_spec(&font, "Hello World! 123", 48.0, TextAlign::Center, 400.0))
                 .unwrap()
         };
-        let mut e1 = TextEngine::baru();
-        let mut e2 = TextEngine::baru();
-        let l1 = buat(&mut e1);
-        let l2 = buat(&mut e2);
+        let mut e1 = TextEngine::new();
+        let mut e2 = TextEngine::new();
+        let l1 = run(&mut e1);
+        let l2 = run(&mut e2);
         assert_eq!(l1.bounds, l2.bounds);
         assert_eq!(l1.runs.len(), l2.runs.len());
         for (r1, r2) in l1.runs.iter().zip(l2.runs.iter()) {
@@ -606,44 +609,47 @@ mod tests {
     }
 
     #[test]
-    fn swash_raster_glyph_a_dan_spasi() {
-        let mut eng = TextEngine::baru();
-        let font = font_contoh();
+    fn swash_rasterizes_glyph_and_skips_whitespace() {
+        let mut eng = TextEngine::new();
+        let font = sample_font();
         let face = eng.font(&font).unwrap();
-        let gid_a = face.glyph_id('A').expect("glyph A ada");
+        let gid_a = face.glyph_id('A').expect("glyph 'A' must exist");
         let bmp = eng
             .raster_glyph(&font, gid_a, 48.0)
             .unwrap()
-            .expect("A punya outline");
+            .expect("'A' must have an outline");
         assert!(bmp.width > 0 && bmp.height > 0);
-        assert!(bmp.pixels.iter().any(|&p| p == 255));
+        assert!(bmp.pixels.contains(&255));
         assert!(bmp.top < 0.0);
 
-        let gid_spasi = face.glyph_id(' ').expect("glyph spasi ada");
-        assert!(eng.raster_glyph(&font, gid_spasi, 48.0).unwrap().is_none());
+        let gid_space = face.glyph_id(' ').expect("space glyph must exist");
+        assert!(eng.raster_glyph(&font, gid_space, 48.0).unwrap().is_none());
     }
 
     #[test]
-    fn font_face_aman_lintas_thread_dan_jalur_galat() {
-        assert!(FontFace::dari_bytes(vec![0u8; 32]).is_err());
-        let f = FontFace::dari_file(&font_contoh()).unwrap();
+    fn font_face_is_thread_safe_and_rejects_corrupt_bytes() {
+        assert!(FontFace::from_bytes(vec![0u8; 32]).is_err());
+        let f = FontFace::from_file(&sample_font()).unwrap();
         let f2 = f.clone();
         let handle = std::thread::spawn(move || {
-            let m = f2.metrik(48.0);
+            let m = f2.metrics(48.0);
             assert!(m.line_height > 0.0);
             assert!(f2.glyph_id('A').is_some());
         });
         handle.join().unwrap();
-        assert!(f.metrik(32.0).line_height > 0.0);
+        assert!(f.metrics(32.0).line_height > 0.0);
     }
 
     #[test]
-    fn font_hilang_pesan_jelas() {
-        let mut eng = TextEngine::baru();
-        let err = match eng.font("tidak-ada/font.ttf") {
+    fn missing_font_reports_file_path() {
+        let mut eng = TextEngine::new();
+        let err = match eng.font("nonexistent/font.ttf") {
             Err(e) => e,
-            Ok(_) => panic!("font palsu tidak seharusnya termuat"),
+            Ok(_) => panic!("missing font should fail to load"),
         };
-        assert!(err.contains("tidak-ada/font.ttf"), "pesan sebut path: {err}");
+        assert!(
+            err.contains("nonexistent/font.ttf"),
+            "error should include path: {err}"
+        );
     }
 }

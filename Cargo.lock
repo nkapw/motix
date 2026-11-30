@@ -1049,12 +1049,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "motion-cli"
+name = "motix-cli"
 version = "0.1.0"
 dependencies = [
- "motion-encode",
- "motion-render",
- "motion-text",
+ "motix-encode",
+ "motix-render",
+ "motix-text",
  "png",
  "pollster",
  "scene-core",
@@ -1065,18 +1065,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "motion-encode"
+name = "motix-encode"
 version = "0.1.0"
 dependencies = [
  "scene-core",
 ]
 
 [[package]]
-name = "motion-render"
+name = "motix-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "motion-text",
+ "motix-text",
  "peniko",
  "png",
  "pollster",
@@ -1088,7 +1088,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "motion-text"
+name = "motix-text"
 version = "0.1.0"
 dependencies = [
  "parley",
@@ -1943,7 +1943,7 @@ dependencies = [
 name = "scene-json"
 version = "0.1.0"
 dependencies = [
- "motion-text",
+ "motix-text",
  "scene-core",
  "schemars",
  "serde",

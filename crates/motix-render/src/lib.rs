@@ -1,11 +1,11 @@
-//! motion-render — renderer 2D vektor native berbasis **Vello 0.12** + **wgpu 30**
-//! dan compute shader efek kustom (`effects.wgsl`).
+//! Native 2D vector renderer powered by **Vello 0.12**, **wgpu 30**, and
+//! custom post-processing compute shaders (`effects.wgsl`).
 //!
-//! Arsitektur modular:
-//! - [`frame`]: evaluasi CPU murni (`build_frame`, bounding box efek, pengkodean `vello::Scene`)
-//! - [`effects`]: sumber daya compute shader efek (lazy-init, bobot Gaussian precomputed, region dispatch)
-//! - [`renderer`]: [`SceneRenderer`] inti — dipakai bersama oleh offscreen & preview
-//! - [`offscreen`]: [`OffscreenRenderer`] — readback RGBA8 ke RAM
+//! Architecture:
+//! - [`frame`]: pure-CPU scene evaluation, effect bounding boxes, and `vello::Scene` encoding
+//! - [`effects`]: lazily initialized compute resources with precomputed Gaussian weights
+//! - [`renderer`]: core [`SceneRenderer`] shared by offscreen rendering and live preview
+//! - [`offscreen`]: [`OffscreenRenderer`] with RGBA8 readback to host memory
 
 pub mod effects;
 pub mod frame;
@@ -13,8 +13,8 @@ pub mod offscreen;
 pub mod renderer;
 
 pub use frame::{
-    build_frame, draw_count_at, rencana_efek, BuiltFrame, DrawKind, FrameItem, LayerDraw,
-    PartikelDraw, RencanaEfek, RencanaGlow, RencanaShadow, RenderError, MAKS_LAPISAN_EFEK,
+    build_frame, draw_count_at, resolve_effect_plan, BuiltFrame, DrawKind, EffectPlan, FrameItem,
+    GlowPlan, LayerDraw, ParticleDraw, RenderError, ShadowPlan, MAX_EFFECT_LAYERS,
 };
 pub use offscreen::OffscreenRenderer;
 pub use renderer::SceneRenderer;
@@ -22,9 +22,9 @@ pub use renderer::SceneRenderer;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motion_text::TextEngine;
+    use motix_text::TextEngine;
 
-    fn font_contoh() -> String {
+    fn sample_font() -> String {
         concat!(
             std::env!("CARGO_MANIFEST_DIR"),
             "/../../examples/assets/DejaVuSans.ttf"
@@ -33,53 +33,52 @@ mod tests {
     }
 
     #[test]
-    fn rect_menghasilkan_satu_lapisan_run() {
+    fn rect_produces_single_run_layer() {
         let scene = scene_json::parse_scene(
             r##"{ "width": 320, "height": 180, "fps": 30, "duration": 1.0,
                  "layers": [ { "id": "b", "shape": { "type": "rect", "width": 40, "height": 20, "fill": "#223344" } } ] }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         let built = build_frame(&scene, 0.0, &mut eng).unwrap();
         assert_eq!(built.items.len(), 1);
         let FrameItem::Run { layers } = &built.items[0] else {
-            panic!("harus FrameItem::Run");
+            panic!("expected FrameItem::Run");
         };
         assert_eq!(layers.len(), 1);
         assert!(matches!(layers[0].kind, DrawKind::Rect { .. }));
     }
 
     #[test]
-    fn teks_parley_menghasilkan_run_glyph_vektor() {
+    fn parley_text_emits_vector_glyphs_and_caches_font() {
         let json = format!(
             r#"{{ "width": 320, "height": 180, "fps": 30, "duration": 1.0,
-                 "layers": [ {{ "id": "t", "shape": {{ "type": "text", "content": "Halo", "font": "{}", "size": 32 }} }} ] }}"#,
-            font_contoh()
+                 "layers": [ {{ "id": "t", "shape": {{ "type": "text", "content": "Test", "font": "{}", "size": 32 }} }} ] }}"#,
+            sample_font()
         );
         let scene = scene_json::parse_scene(&json).unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         assert_eq!(draw_count_at(&scene, 0.0, &mut eng).unwrap(), 4);
-        assert_eq!(eng.jumlah_font_tercache(), 1);
-        // Frame kedua memakai font yang sudah tercache.
+        assert_eq!(eng.cached_font_count(), 1);
         assert_eq!(draw_count_at(&scene, 0.5, &mut eng).unwrap(), 4);
-        assert_eq!(eng.jumlah_font_tercache(), 1);
+        assert_eq!(eng.cached_font_count(), 1);
     }
 
     #[test]
-    fn partikel_menghasilkan_primitif_lunak_deterministik() {
+    fn particles_emit_deterministic_soft_primitives() {
         let scene = scene_json::parse_scene(
             r##"{ "width": 320, "height": 180, "fps": 30, "duration": 1.0,
                  "layers": [ { "id": "p", "shape": { "type": "particle", "rate": 10, "life": 1.0, "seed": 3 } } ] }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         let b1 = build_frame(&scene, 0.55, &mut eng).unwrap();
         let b2 = build_frame(&scene, 0.55, &mut eng).unwrap();
         let FrameItem::Run { layers: l1 } = &b1.items[0] else { panic!() };
         let FrameItem::Run { layers: l2 } = &b2.items[0] else { panic!() };
         let DrawKind::Particles { items: p1 } = &l1[0].kind else { panic!() };
         let DrawKind::Particles { items: p2 } = &l2[0].kind else { panic!() };
-        // Partikel i=0 (age=0.55) .. i=5 (age=0.05) semuanya aktif dengan alpha > 0.
+        // Particles i=0 (age=0.55) .. i=5 (age=0.05) are alive with alpha > 0.
         assert_eq!(p1.len(), 6);
         assert_eq!(p1.len(), p2.len());
         for (a, b) in p1.iter().zip(p2.iter()) {
@@ -91,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn efek_mengelompokkan_item_run_dan_efek_dengan_region_ketat() {
+    fn effects_split_runs_and_compute_tight_region() {
         let scene = scene_json::parse_scene(
             r##"{ "width": 1280, "height": 720, "fps": 30, "duration": 1.0,
                  "layers": [
@@ -103,49 +102,49 @@ mod tests {
                  ] }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         let built = build_frame(&scene, 0.0, &mut eng).unwrap();
-        assert_eq!(built.items.len(), 3, "Run | Efek | Run");
+        assert_eq!(built.items.len(), 3, "expected Run | Effect | Run");
         assert!(matches!(built.items[0], FrameItem::Run { .. }));
-        let FrameItem::Efek { region, .. } = &built.items[1] else {
-            panic!("item kedua harus Efek");
+        let FrameItem::Effect { region, .. } = &built.items[1] else {
+            panic!("second item must be Effect");
         };
-        let luas_region = (region[2] - region[0]) * (region[3] - region[1]);
-        assert!(luas_region < 50 * 50, "region terlalu lebar: {region:?}");
+        let region_area = (region[2] - region[0]) * (region[3] - region[1]);
+        assert!(region_area < 50 * 50, "effect region too wide: {region:?}");
         assert!(matches!(built.items[2], FrameItem::Run { .. }));
     }
 
     #[test]
-    fn lapisan_opacity_atau_scale_nol_dilewati() {
+    fn skips_zero_opacity_and_zero_scale_layers() {
         let scene = scene_json::parse_scene(
             r##"{ "width": 320, "height": 180, "fps": 30, "duration": 1.0,
                  "layers": [
-                    { "id": "transparan", "shape": { "type": "circle", "radius": 20, "fill": "#ffffff" },
+                    { "id": "invisible", "shape": { "type": "circle", "radius": 20, "fill": "#ffffff" },
                       "opacity": 0, "effects": [ { "type": "blur", "radius": 10 } ] },
-                    { "id": "skala_nol", "shape": { "type": "rect", "width": 40, "height": 40, "fill": "#ffffff" },
+                    { "id": "zero_scale", "shape": { "type": "rect", "width": 40, "height": 40, "fill": "#ffffff" },
                       "scale": 0 }
                  ] }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         let built = build_frame(&scene, 0.0, &mut eng).unwrap();
         assert!(built.items.is_empty());
     }
 
     #[test]
-    fn bobot_gaussian_ternormalisasi_dan_simetris() {
-        let (k, w) = effects::bobot_gaussian(20.0);
+    fn gaussian_weights_are_normalized_and_symmetric() {
+        let (k, w) = effects::gaussian_weights(20.0);
         assert!(k > 0 && k <= 64);
         let mut total = w[0];
         for i in 1..=k as usize {
             assert!(w[i] > 0.0 && w[i] <= w[i - 1]);
             total += 2.0 * w[i];
         }
-        assert!((total - 1.0).abs() < 1e-5, "total bobot harus 1.0, dapat {total}");
+        assert!((total - 1.0).abs() < 1e-5, "weight sum must be 1.0, got {total}");
     }
 
     #[test]
-    fn rencana_efek_meresolusi_warna_dan_alpha() {
+    fn effect_plan_resolves_colors_and_alpha() {
         let scene = scene_json::parse_scene(
             r##"{ "width": 320, "height": 180, "fps": 30, "duration": 1.0,
                  "layers": [ { "id": "x", "shape": { "type": "circle", "radius": 8, "fill": "#445566" },
@@ -156,33 +155,33 @@ mod tests {
                    ] } ] }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
+        let mut eng = TextEngine::new();
         let built = build_frame(&scene, 0.0, &mut eng).unwrap();
-        let FrameItem::Efek { rencana, .. } = &built.items[0] else {
-            panic!("item pertama harus Efek");
+        let FrameItem::Effect { plan, .. } = &built.items[0] else {
+            panic!("first item must be Effect");
         };
-        let g = rencana.glow.expect("glow ada");
-        assert!((g.warna[0] - 1.0).abs() < 1e-5 && g.warna[1] < 1e-5);
+        let g = plan.glow.expect("glow must be present");
+        assert!((g.color[0] - 1.0).abs() < 1e-5 && g.color[1] < 1e-5);
         let alpha = 0x80 as f32 / 255.0;
-        assert!((g.intensitas - 2.0 * alpha).abs() < 1e-5, "intensitas × alpha");
-        let s = rencana.shadow.expect("bayangan ada");
+        assert!((g.intensity - 2.0 * alpha).abs() < 1e-5);
+        let s = plan.shadow.expect("shadow must be present");
         assert!((s.alpha - 0xcc as f32 / 255.0).abs() < 1e-5);
         assert_eq!(s.offset, [6.0, -4.0]);
-        assert!(rencana.blur.is_none());
+        assert!(plan.blur.is_none());
     }
 
-    fn coba_renderer(w: u32, h: u32) -> Option<OffscreenRenderer> {
+    fn try_renderer(w: u32, h: u32) -> Option<OffscreenRenderer> {
         OffscreenRenderer::new_blocking(w, h).ok()
     }
 
-    fn piksel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
         let o = ((y * w + x) * 4) as usize;
         [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
     }
 
     #[test]
-    fn gpu_efek_lapisan_pertama_clear_background_dan_tanpa_smear_antar_frame() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_first_effect_layer_clears_background_without_smearing() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
         let scene = scene_json::parse_scene(
@@ -191,7 +190,7 @@ mod tests {
                 "background": "#204060",
                 "layers": [
                     {
-                        "id": "bola",
+                        "id": "ball",
                         "shape": { "type": "circle", "radius": 8, "fill": "#ff0000" },
                         "position": [
                             { "t": 0.0, "v": [16, 32] },
@@ -205,30 +204,30 @@ mod tests {
         .unwrap();
 
         let f0 = r.render_frame(&scene, 0.0).unwrap();
-        let bg0 = piksel(&f0, 64, 56, 8);
+        let bg0 = pixel_at(&f0, 64, 56, 8);
         assert!(
             (bg0[0] as i32 - 0x20).abs() <= 1
                 && (bg0[1] as i32 - 0x40).abs() <= 1
                 && (bg0[2] as i32 - 0x60).abs() <= 1
                 && bg0[3] == 255,
-            "background frame 0 salah: {bg0:?}"
+            "unexpected frame 0 background: {bg0:?}"
         );
-        assert!(piksel(&f0, 64, 16, 32)[0] > 180);
+        assert!(pixel_at(&f0, 64, 16, 32)[0] > 180);
 
         let f1 = r.render_frame(&scene, 1.0).unwrap();
-        let bekas = piksel(&f1, 64, 16, 32);
+        let prev_pos = pixel_at(&f1, 64, 16, 32);
         assert!(
-            (bekas[0] as i32 - 0x20).abs() <= 2
-                && (bekas[1] as i32 - 0x40).abs() <= 2
-                && (bekas[2] as i32 - 0x60).abs() <= 2,
-            "posisi lama tersmear di frame 1: {bekas:?}"
+            (prev_pos[0] as i32 - 0x20).abs() <= 2
+                && (prev_pos[1] as i32 - 0x40).abs() <= 2
+                && (prev_pos[2] as i32 - 0x60).abs() <= 2,
+            "previous position smeared into frame 1: {prev_pos:?}"
         );
-        assert!(piksel(&f1, 64, 48, 32)[0] > 180);
+        assert!(pixel_at(&f1, 64, 48, 32)[0] > 180);
     }
 
     #[test]
-    fn gpu_efek_lapisan_pertama_tidak_terhapus_run_berikutnya() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_first_effect_layer_persists_across_subsequent_run() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
         let scene = scene_json::parse_scene(
@@ -237,13 +236,13 @@ mod tests {
                 "background": "#102030",
                 "layers": [
                     {
-                        "id": "efek_awal",
+                        "id": "initial_effect",
                         "shape": { "type": "circle", "radius": 8, "fill": "#ff0000" },
                         "position": [16, 32],
                         "effects": [ { "type": "blur", "radius": 2 } ]
                     },
                     {
-                        "id": "run_kedua",
+                        "id": "second_run",
                         "shape": { "type": "rect", "width": 16, "height": 16, "fill": "#00ff00" },
                         "position": [48, 32]
                     }
@@ -253,15 +252,15 @@ mod tests {
         .unwrap();
 
         let f = r.render_frame(&scene, 0.0).unwrap();
-        let p_efek = piksel(&f, 64, 16, 32);
-        let p_run = piksel(&f, 64, 48, 32);
-        assert!(p_efek[0] > 180, "lapisan efek pertama terhapus oleh run berikutnya: {p_efek:?}");
-        assert!(p_run[1] > 200, "lapisan run kedua tidak tergambar: {p_run:?}");
+        let p_effect = pixel_at(&f, 64, 16, 32);
+        let p_run = pixel_at(&f, 64, 48, 32);
+        assert!(p_effect[0] > 180, "first effect layer overwritten by run: {p_effect:?}");
+        assert!(p_run[1] > 200, "second run layer missing: {p_run:?}");
     }
 
     #[test]
-    fn gpu_glow_bekerja_untuk_warna_berbeda_dari_lapisan() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_glow_renders_distinct_color_from_layer_fill() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
         let scene = scene_json::parse_scene(
@@ -270,7 +269,7 @@ mod tests {
                 "background": "#000000",
                 "layers": [
                     {
-                        "id": "merah_glow_biru",
+                        "id": "red_with_blue_glow",
                         "shape": { "type": "circle", "radius": 10, "fill": "#ff0000" },
                         "position": [32, 32],
                         "effects": [
@@ -283,16 +282,16 @@ mod tests {
         .unwrap();
 
         let f = r.render_frame(&scene, 0.0).unwrap();
-        let halo = piksel(&f, 64, 32, 18);
+        let halo = pixel_at(&f, 64, 32, 18);
         assert!(
             halo[2] > 30,
-            "halo glow biru pada lingkaran merah seharusnya tampak, dapat {halo:?}"
+            "blue glow halo should appear around red circle, got {halo:?}"
         );
     }
 
     #[test]
-    fn gpu_drop_shadow_di_tepi_kanvas_tidak_smear() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_drop_shadow_near_canvas_edge_does_not_smear() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
         let scene = scene_json::parse_scene(
@@ -301,7 +300,7 @@ mod tests {
                 "background": "#ffffff",
                 "layers": [
                     {
-                        "id": "tepi_atas",
+                        "id": "top_edge",
                         "shape": { "type": "rect", "width": 20, "height": 8, "fill": "#ff0000" },
                         "position": [32, 4],
                         "effects": [
@@ -314,21 +313,21 @@ mod tests {
         .unwrap();
 
         let f = r.render_frame(&scene, 0.0).unwrap();
-        let celah = piksel(&f, 64, 32, 12);
+        let gap = pixel_at(&f, 64, 32, 12);
         assert!(
-            celah[0] > 230 && celah[1] > 230 && celah[2] > 230,
-            "celah antara kotak tepi dan bayangan seharusnya putih, dapat {celah:?}"
+            gap[0] > 230 && gap[1] > 230 && gap[2] > 230,
+            "gap between rect and shadow should remain white, got {gap:?}"
         );
-        let bayangan = piksel(&f, 64, 32, 24);
+        let shadow = pixel_at(&f, 64, 32, 24);
         assert!(
-            bayangan[0] < 80 && bayangan[1] < 80 && bayangan[2] < 80,
-            "bayangan di y=24 seharusnya gelap, dapat {bayangan:?}"
+            shadow[0] < 80 && shadow[1] < 80 && shadow[2] < 80,
+            "shadow at y=24 should be dark, got {shadow:?}"
         );
     }
 
     #[test]
-    fn gpu_teks_parley_tergambar_tajam_oleh_vello() {
-        let Some(mut r) = coba_renderer(128, 64) else {
+    fn gpu_vello_renders_parley_text_crisply() {
+        let Some(mut r) = try_renderer(128, 64) else {
             return;
         };
         let json = format!(
@@ -337,7 +336,7 @@ mod tests {
                 "background": "#000000",
                 "layers": [
                     {{
-                        "id": "teks",
+                        "id": "text",
                         "shape": {{
                             "type": "text",
                             "content": "HI",
@@ -350,23 +349,27 @@ mod tests {
                     }}
                 ]
             }}"##,
-            font_contoh()
+            sample_font()
         );
         let scene = scene_json::parse_scene(&json).unwrap();
         let f = r.render_frame(&scene, 0.0).unwrap();
-        // Pastikan ada piksel putih terang dari glyph vektor yang dirender Vello.
-        let piksel_terang = f.chunks_exact(4).filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
-        assert!(piksel_terang > 100, "glyph teks Vello seharusnya tergambar, terang={piksel_terang}");
+        let bright_pixels = f
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert!(bright_pixels > 100, "expected visible text glyphs, bright={bright_pixels}");
     }
 
     #[test]
-    fn group_hierarkis_start_end_dan_efek_ber_track() {
+    fn hierarchical_group_time_window_and_tracked_effect() {
         let scene = scene_json::parse_scene(
             r##"{
                 "width": 640, "height": 360, "fps": 30, "duration": 2.0,
                 "layers": [
                     {
-                        "id": "grup",
+                        "id": "grp",
                         "start": 0.5,
                         "end": 1.5,
                         "position": [100, 50],
@@ -380,7 +383,7 @@ mod tests {
                         "shape": {
                             "type": "group",
                             "children": [
-                                { "id": "anak", "position": [20, 10], "opacity": 0.5,
+                                { "id": "child", "position": [20, 10], "opacity": 0.5,
                                   "shape": { "type": "circle", "radius": 10, "fill": "#ff0000" } }
                             ]
                         }
@@ -389,34 +392,32 @@ mod tests {
             }"##,
         )
         .unwrap();
-        let mut eng = TextEngine::baru();
-        // Di luar jendela [0.5, 1.5) → kosong.
+        let mut eng = TextEngine::new();
         assert!(build_frame(&scene, 0.2, &mut eng).unwrap().items.is_empty());
         assert!(build_frame(&scene, 1.6, &mut eng).unwrap().items.is_empty());
 
-        // Pada t=0.5: blur radius = 12 → FrameItem::Efek dengan Group.
-        let f_efek = build_frame(&scene, 0.5, &mut eng).unwrap();
-        assert_eq!(f_efek.items.len(), 1);
-        assert!(matches!(f_efek.items[0], FrameItem::Efek { .. }));
+        // At t=0.5, blur radius is 12 -> FrameItem::Effect.
+        let f_effect = build_frame(&scene, 0.5, &mut eng).unwrap();
+        assert_eq!(f_effect.items.len(), 1);
+        assert!(matches!(f_effect.items[0], FrameItem::Effect { .. }));
 
-        // Pada t=1.0: blur radius = 0 → otomatis jatuh ke jalur cepat FrameItem::Run
-        // dengan transform & opacity anak terkomposisi (0.5 * 0.5 = 0.25).
+        // At t=1.0, blur radius is 0 -> falls back to fast path FrameItem::Run
+        // with composed child opacity (0.5 * 0.5 = 0.25).
         let f_run = build_frame(&scene, 1.0, &mut eng).unwrap();
         let FrameItem::Run { layers } = &f_run.items[0] else {
-            panic!("saat radius blur 0 seharusnya memakai jalur cepat Run");
+            panic!("blur radius 0 should take the fast Run path");
         };
         assert_eq!(layers.len(), 1);
         assert!((layers[0].opacity - 0.25).abs() < 1e-5);
     }
 
     #[test]
-    fn gpu_image_png_dan_group_tergambar_oleh_vello() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_vello_renders_png_image_inside_group() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
-        // Buat PNG 4x4 hijau murni sementara.
         let path = std::env::temp_dir()
-            .join(format!("motion-render-img-{}.png", std::process::id()));
+            .join(format!("motix-render-img-{}.png", std::process::id()));
         {
             let f = std::fs::File::create(&path).unwrap();
             let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 4, 4);
@@ -432,13 +433,13 @@ mod tests {
                 "background": "#000000",
                 "layers": [
                     {{
-                        "id": "grup_img",
+                        "id": "img_group",
                         "position": [32, 32],
                         "shape": {{
                             "type": "group",
                             "children": [
                                 {{
-                                    "id": "gambar",
+                                    "id": "img",
                                     "shape": {{
                                         "type": "image",
                                         "src": "{}",
@@ -457,13 +458,16 @@ mod tests {
         let scene = scene_json::parse_scene(&json).unwrap();
         let f = r.render_frame(&scene, 0.0).unwrap();
         let _ = std::fs::remove_file(&path);
-        let tengah = piksel(&f, 64, 32, 32);
-        assert!(tengah[1] > 200 && tengah[0] < 20, "gambar hijau harus tampak di tengah: {tengah:?}");
+        let center = pixel_at(&f, 64, 32, 32);
+        assert!(
+            center[1] > 200 && center[0] < 20,
+            "green image should be visible at center: {center:?}"
+        );
     }
 
     #[test]
-    fn gpu_ukuran_scene_tidak_cocok_ditolak() {
-        let Some(mut r) = coba_renderer(64, 64) else {
+    fn gpu_rejects_mismatched_scene_dimensions() {
+        let Some(mut r) = try_renderer(64, 64) else {
             return;
         };
         let scene = scene_json::parse_scene(

@@ -1,34 +1,34 @@
-//! Sumber daya GPU efek fase 3 (diintegrasikan dengan Vello 0.12 + wgpu 30):
-//! - Lazy-initialized: hanya dialokasikan bila scene benar-benar punya `effects`.
-//! - Hemat VRAM: memakai ulang `tex_a` sebagai scratch horizontal untuk semua rantai.
-//! - Bobot Gaussian diprekomputasi & dinormalisasi sekali di CPU per pass blur.
-//! - Dispatch compute & scissor komposit dibatasi ke region bounding-box lapisan.
-//! - Menangani konversi straight-alpha keluaran Vello → premultiplied pada pass H
-//!   dan pada `cs_compose` untuk mencegah dark fringing.
+//! GPU post-processing resources integrated with Vello 0.12 and wgpu 30:
+//! - Lazily initialized only when a frame contains active `effects`.
+//! - Reuses `tex_a` as the horizontal scratch target across all blur chains.
+//! - Precomputes normalized Gaussian weights on the CPU per blur pass.
+//! - Restricts compute dispatch and composite scissor rects to each layer's bounding box.
+//! - Converts Vello's straight-alpha output to premultiplied alpha in the horizontal
+//!   blur pass and in `cs_compose` to prevent dark fringing.
 
-use crate::frame::{sigma_gaussian, tap_gaussian, FrameItem, RenderError, MAKS_LAPISAN_EFEK};
+use crate::frame::{gaussian_sigma, gaussian_taps, FrameItem, RenderError, MAX_EFFECT_LAYERS};
 
-/// Stride slot uniform dinamis untuk `BlurParams` (304 byte → kelipatan 256 = 512B).
+/// Dynamic uniform slot stride for `BlurParams` (304 bytes aligned to 256 -> 512 bytes).
 const BLUR_SLOT_STRIDE: u64 = 512;
-/// Ukuran struct `BlurParams` dalam byte: dir_k (16) + region (16) + weights[17] (272) = 304B.
+/// Byte size of `BlurParams`: `dir_k` (16) + `region` (16) + `weights[17]` (272) = 304 bytes.
 const BLUR_PARAMS_BYTES: u64 = 304;
 
-/// Stride slot uniform dinamis untuk `ComposeParams` (80 byte → kelipatan 256 = 256B).
+/// Dynamic uniform slot stride for `ComposeParams` (80 bytes aligned to 256 -> 256 bytes).
 const COMPOSE_SLOT_STRIDE: u64 = 256;
-/// Ukuran struct `ComposeParams` dalam byte: 5 × vec4 = 80B.
+/// Byte size of `ComposeParams`: 5 × vec4 = 80 bytes.
 const COMPOSE_PARAMS_BYTES: u64 = 80;
 
-/// Prekomputasi bobot Gaussian ternormalisasi `weights[0..=k]` (dikemas ke `[f32; 68]`).
-pub(crate) fn bobot_gaussian(radius: f32) -> (u32, [f32; 68]) {
-    let sigma = sigma_gaussian(radius);
-    let k = tap_gaussian(radius);
+/// Precomputes normalized Gaussian kernel weights `weights[0..=k]` packed into `[f32; 68]`.
+pub(crate) fn gaussian_weights(radius: f32) -> (u32, [f32; 68]) {
+    let sigma = gaussian_sigma(radius);
+    let k = gaussian_taps(radius);
     let mut w = [0.0f32; 68];
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     w[0] = 1.0;
     let mut total = 1.0f32;
-    for i in 1..=k as usize {
+    for (i, slot) in w.iter_mut().enumerate().take(k as usize + 1).skip(1) {
         let val = (-((i * i) as f32) * inv_2s2).exp();
-        w[i] = val;
+        *slot = val;
         total += 2.0 * val;
     }
     let inv_total = 1.0 / total;
@@ -38,22 +38,22 @@ pub(crate) fn bobot_gaussian(radius: f32) -> (u32, [f32; 68]) {
     (k, w)
 }
 
-/// Sumber daya GPU efek untuk satu kanvas `Rgba8Unorm` berukuran tetap.
+/// GPU post-processing pipeline and scratch textures for a fixed `Rgba8Unorm` canvas.
 ///
-/// Peta tekstur (semuanya `w × h`, `Rgba8Unorm`):
-/// - `layer` : target render Vello untuk satu lapisan / run (STORAGE_BINDING + TEXTURE_BINDING)
-/// - `a`     : ping-pong scratch horizontal (dipakai ulang oleh glow, blur utama, shadow)
-/// - `b`     : hasil blur glow (vertikal, premultiplied)
-/// - `d`     : hasil blur utama (vertikal, premultiplied)
-/// - `e`     : hasil mask siluet bayangan (vertikal, premultiplied)
-/// - `f`     : hasil komposisi (premultiplied, dikomposit ke `canvas_tex`)
-pub(crate) struct EfekResources {
+/// Texture layout (all `w × h`, `Rgba8Unorm`):
+/// - `layer`: Vello render target for a single layer or run (`STORAGE_BINDING | TEXTURE_BINDING`)
+/// - `a`: horizontal blur scratch target (shared across glow, primary blur, and shadow)
+/// - `b`: vertical glow blur output (premultiplied)
+/// - `d`: vertical primary blur output (premultiplied)
+/// - `e`: vertical drop shadow mask output (premultiplied)
+/// - `f`: composed effect output (premultiplied, composited onto `canvas_tex`)
+pub(crate) struct EffectResources {
     pub(crate) layer_view: wgpu::TextureView,
     pub(crate) blur_pipeline: wgpu::ComputePipeline,
     pub(crate) compose_pipeline: wgpu::ComputePipeline,
-    /// Komposit `tex_f` (premultiplied + additive glow) ke `canvas_tex`.
-    pub(crate) composite_efek_pipeline: wgpu::RenderPipeline,
-    /// Komposit `layer_tex` (straight alpha dari Vello) ke `canvas_tex` untuk `FrameItem::Run`.
+    /// Composites `tex_f` (premultiplied + additive glow) onto `canvas_tex`.
+    pub(crate) composite_effect_pipeline: wgpu::RenderPipeline,
+    /// Composites `layer_tex` (straight alpha from Vello) onto `canvas_tex` for `FrameItem::Run`.
     pub(crate) composite_run_pipeline: wgpu::RenderPipeline,
     blur_ubo: wgpu::Buffer,
     compose_ubo: wgpu::Buffer,
@@ -64,17 +64,17 @@ pub(crate) struct EfekResources {
     pub(crate) blur_bg_a_d: wgpu::BindGroup,
     pub(crate) blur_bg_a_e: wgpu::BindGroup,
     pub(crate) compose_bg: wgpu::BindGroup,
-    pub(crate) composite_efek_bg: wgpu::BindGroup,
+    pub(crate) composite_effect_bg: wgpu::BindGroup,
     pub(crate) composite_layer_bg: wgpu::BindGroup,
 }
 
-impl EfekResources {
-    pub(crate) fn baru(device: &wgpu::Device, w: u32, h: u32) -> Result<Self, RenderError> {
-        let ukuran = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let buat_tex = |label: &'static str, usage: wgpu::TextureUsages| {
+impl EffectResources {
+    pub(crate) fn new(device: &wgpu::Device, w: u32, h: u32) -> Result<Self, RenderError> {
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let create_tex = |label: &'static str, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: ukuran,
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -83,32 +83,27 @@ impl EfekResources {
                 view_formats: &[],
             })
         };
-        // Vello menulis lewat compute shader (`STORAGE_BINDING`), lalu dibaca oleh
-        // compute blur/compose atau fragment composite (`TEXTURE_BINDING`).
-        let layer_tex = buat_tex(
-            "efek.layer",
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
         let scratch = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let tex_a = buat_tex("efek.a", scratch);
-        let tex_b = buat_tex("efek.b", scratch);
-        let tex_d = buat_tex("efek.d", scratch);
-        let tex_e = buat_tex("efek.e", scratch);
-        let tex_f = buat_tex("efek.f", scratch);
-        let lihat = |t: &wgpu::Texture| t.create_view(&Default::default());
-        let layer_view = lihat(&layer_tex);
-        let va = lihat(&tex_a);
-        let vb = lihat(&tex_b);
-        let vd = lihat(&tex_d);
-        let ve = lihat(&tex_e);
-        let vf = lihat(&tex_f);
+        let layer_tex = create_tex("motix.effect.layer", scratch);
+        let tex_a = create_tex("motix.effect.a", scratch);
+        let tex_b = create_tex("motix.effect.b", scratch);
+        let tex_d = create_tex("motix.effect.d", scratch);
+        let tex_e = create_tex("motix.effect.e", scratch);
+        let tex_f = create_tex("motix.effect.f", scratch);
+        let view_of = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let layer_view = view_of(&layer_tex);
+        let va = view_of(&tex_a);
+        let vb = view_of(&tex_b);
+        let vd = view_of(&tex_d);
+        let ve = view_of(&tex_e);
+        let vf = view_of(&tex_f);
 
-        let modul = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("motion-render.efek.shader"),
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("motix-render.effect.shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
         });
 
-        let tekstur_load = wgpu::BindingType::Texture {
+        let texture_load = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
@@ -121,12 +116,12 @@ impl EfekResources {
 
         // --- Blur compute pipeline ---
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("efek.bgl.blur"),
+            label: Some("motix.effect.bgl.blur"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: tekstur_load,
+                    ty: texture_load,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -150,14 +145,14 @@ impl EfekResources {
             ],
         });
         let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("efek.pl.blur"),
+            label: Some("motix.effect.pl.blur"),
             bind_group_layouts: &[Some(&blur_bgl)],
             immediate_size: 0,
         });
         let blur_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("efek.pipeline.blur"),
+            label: Some("motix.effect.pipeline.blur"),
             layout: Some(&blur_pl),
-            module: &modul,
+            module: &shader,
             entry_point: Some("cs_blur"),
             compilation_options: Default::default(),
             cache: None,
@@ -165,30 +160,30 @@ impl EfekResources {
 
         // --- Compose compute pipeline ---
         let compose_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("efek.bgl.compose"),
+            label: Some("motix.effect.bgl.compose"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: tekstur_load,
+                    ty: texture_load,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: tekstur_load,
+                    ty: texture_load,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: tekstur_load,
+                    ty: texture_load,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: tekstur_load,
+                    ty: texture_load,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -212,14 +207,14 @@ impl EfekResources {
             ],
         });
         let compose_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("efek.pl.compose"),
+            label: Some("motix.effect.pl.compose"),
             bind_group_layouts: &[Some(&compose_bgl)],
             immediate_size: 0,
         });
         let compose_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("efek.pipeline.compose"),
+            label: Some("motix.effect.pipeline.compose"),
             layout: Some(&compose_pl),
-            module: &modul,
+            module: &shader,
             entry_point: Some("cs_compose"),
             compilation_options: Default::default(),
             cache: None,
@@ -227,7 +222,7 @@ impl EfekResources {
 
         // --- Composite render pipelines (`Rgba8Unorm` canvas_tex) ---
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("efek.bgl.composite"),
+            label: Some("motix.effect.bgl.composite"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -248,22 +243,22 @@ impl EfekResources {
             ],
         });
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("efek.pl.composite"),
+            label: Some("motix.effect.pl.composite"),
             bind_group_layouts: &[Some(&composite_bgl)],
             immediate_size: 0,
         });
-        let buat_comp_pipeline = |label: &'static str, blend: wgpu::BlendState| {
+        let create_comp_pipeline = |label: &'static str, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&composite_pl),
                 vertex: wgpu::VertexState {
-                    module: &modul,
+                    module: &shader,
                     entry_point: Some("vs_composite"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &modul,
+                    module: &shader,
                     entry_point: Some("fs_composite"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -282,32 +277,32 @@ impl EfekResources {
                 cache: None,
             })
         };
-        let composite_efek_pipeline = buat_comp_pipeline(
-            "efek.pipeline.composite_efek",
+        let composite_effect_pipeline = create_comp_pipeline(
+            "motix.effect.pipeline.composite_effect",
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let composite_run_pipeline = buat_comp_pipeline(
-            "efek.pipeline.composite_run",
+        let composite_run_pipeline = create_comp_pipeline(
+            "motix.effect.pipeline.composite_run",
             wgpu::BlendState::ALPHA_BLENDING,
         );
 
-        // --- Buffer uniform slot (reused antar frame) ---
-        let blur_buf_size = BLUR_SLOT_STRIDE * 6 * MAKS_LAPISAN_EFEK as u64;
-        let compose_buf_size = COMPOSE_SLOT_STRIDE * MAKS_LAPISAN_EFEK as u64;
+        // --- Dynamic uniform buffers (reused across frames) ---
+        let blur_buf_size = BLUR_SLOT_STRIDE * 6 * MAX_EFFECT_LAYERS as u64;
+        let compose_buf_size = COMPOSE_SLOT_STRIDE * MAX_EFFECT_LAYERS as u64;
         let blur_ubo = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("efek.blur.ubo"),
+            label: Some("motix.effect.blur.ubo"),
             size: blur_buf_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let compose_ubo = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("efek.compose.ubo"),
+            label: Some("motix.effect.compose.ubo"),
             size: compose_buf_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        let slot_blur = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        let blur_slot = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &blur_ubo,
             offset: 0,
             size: Some(std::num::NonZeroU64::new(BLUR_PARAMS_BYTES).unwrap()),
@@ -325,17 +320,17 @@ impl EfekResources {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(dst),
                     },
-                    wgpu::BindGroupEntry { binding: 2, resource: slot_blur.clone() },
+                    wgpu::BindGroupEntry { binding: 2, resource: blur_slot.clone() },
                 ],
             })
         };
-        let blur_bg_layer_a = blur_bg("efek.bg.layer_a", &layer_view, &va);
-        let blur_bg_a_b = blur_bg("efek.bg.a_b", &va, &vb);
-        let blur_bg_a_d = blur_bg("efek.bg.a_d", &va, &vd);
-        let blur_bg_a_e = blur_bg("efek.bg.a_e", &va, &ve);
+        let blur_bg_layer_a = blur_bg("motix.effect.bg.layer_a", &layer_view, &va);
+        let blur_bg_a_b = blur_bg("motix.effect.bg.a_b", &va, &vb);
+        let blur_bg_a_d = blur_bg("motix.effect.bg.a_d", &va, &vd);
+        let blur_bg_a_e = blur_bg("motix.effect.bg.a_e", &va, &ve);
 
         let compose_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("efek.bg.compose"),
+            label: Some("motix.effect.bg.compose"),
             layout: &compose_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -370,13 +365,13 @@ impl EfekResources {
         });
 
         let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("efek.composite.sampler"),
+            label: Some("motix.effect.composite.sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let buat_comp_bg = |label, view: &wgpu::TextureView| {
+        let create_comp_bg = |label, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &composite_bgl,
@@ -392,14 +387,14 @@ impl EfekResources {
                 ],
             })
         };
-        let composite_efek_bg = buat_comp_bg("efek.bg.composite_efek", &vf);
-        let composite_layer_bg = buat_comp_bg("efek.bg.composite_layer", &layer_view);
+        let composite_effect_bg = create_comp_bg("motix.effect.bg.composite_effect", &vf);
+        let composite_layer_bg = create_comp_bg("motix.effect.bg.composite_layer", &layer_view);
 
         Ok(Self {
             layer_view,
             blur_pipeline,
             compose_pipeline,
-            composite_efek_pipeline,
+            composite_effect_pipeline,
             composite_run_pipeline,
             blur_ubo,
             compose_ubo,
@@ -410,28 +405,28 @@ impl EfekResources {
             blur_bg_a_d,
             blur_bg_a_e,
             compose_bg,
-            composite_efek_bg,
+            composite_effect_bg,
             composite_layer_bg,
         })
     }
 
-    /// Isi uniform buffer blur + compose untuk seluruh item efek pada satu frame.
-    pub(crate) fn unggah_uniform_frame(
+    /// Packs and uploads blur and compose uniforms for all effect items in a frame.
+    pub(crate) fn upload_frame_uniforms(
         &mut self,
         queue: &wgpu::Queue,
         items: &[FrameItem],
     ) -> Result<usize, RenderError> {
-        let jumlah_efek = items
+        let effect_count = items
             .iter()
-            .filter(|it| matches!(it, FrameItem::Efek { .. }))
+            .filter(|it| matches!(it, FrameItem::Effect { .. }))
             .count();
-        if jumlah_efek > MAKS_LAPISAN_EFEK {
+        if effect_count > MAX_EFFECT_LAYERS {
             return Err(RenderError(format!(
-                "frame punya {jumlah_efek} lapisan ber-efek, melebihi batas {MAKS_LAPISAN_EFEK} per scene. Kurangi jumlah lapisan dengan field effects"
+                "frame has {effect_count} effect layers, exceeding the limit of {MAX_EFFECT_LAYERS}. Reduce layers using `effects`"
             )));
         }
 
-        let tulis_blur = |data: &mut [u8],
+        let write_blur = |data: &mut [u8],
                           idx: usize,
                           dir: [i32; 2],
                           k: u32,
@@ -447,61 +442,61 @@ impl EfekResources {
 
         let mut slot = 0usize;
         for item in items {
-            let FrameItem::Efek { rencana, region, .. } = item else {
+            let FrameItem::Effect { plan, region, .. } = item else {
                 continue;
             };
             let mut s = slot * 6;
-            if let Some(g) = &rencana.glow {
-                let (k, w) = bobot_gaussian(g.radius);
-                // Pass H membaca `layer_tex` (straight alpha dari Vello) → premul = 1.
-                tulis_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
+            if let Some(g) = &plan.glow {
+                let (k, w) = gaussian_weights(g.radius);
+                // Horizontal pass reads straight-alpha `layer_tex` from Vello -> premul = 1.
+                write_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
                 s += 1;
-                tulis_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
-                s += 1;
-            }
-            if let Some(b) = rencana.blur {
-                let (k, w) = bobot_gaussian(b);
-                tulis_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
-                s += 1;
-                tulis_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
+                write_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
                 s += 1;
             }
-            if let Some(sh) = &rencana.shadow {
-                let (k, w) = bobot_gaussian(sh.radius);
-                tulis_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
+            if let Some(b) = plan.blur {
+                let (k, w) = gaussian_weights(b);
+                write_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
                 s += 1;
-                tulis_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
+                write_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
+                s += 1;
+            }
+            if let Some(sh) = &plan.shadow {
+                let (k, w) = gaussian_weights(sh.radius);
+                write_blur(&mut self.blur_data, s, [1, 0], k, 1, *region, &w);
+                s += 1;
+                write_blur(&mut self.blur_data, s, [0, 1], k, 0, *region, &w);
             }
 
             let o = slot * COMPOSE_SLOT_STRIDE as usize;
-            let bayangan = rencana.shadow.as_ref();
-            let glow = rencana.glow.as_ref();
+            let shadow = plan.shadow.as_ref();
+            let glow = plan.glow.as_ref();
             let floats: [[f32; 4]; 4] = [
                 [
-                    bayangan.map(|s| s.offset[0]).unwrap_or(0.0),
-                    bayangan.map(|s| s.offset[1]).unwrap_or(0.0),
-                    if bayangan.is_some() { 1.0 } else { 0.0 },
+                    shadow.map(|s| s.offset[0]).unwrap_or(0.0),
+                    shadow.map(|s| s.offset[1]).unwrap_or(0.0),
+                    if shadow.is_some() { 1.0 } else { 0.0 },
                     if glow.is_some() { 1.0 } else { 0.0 },
                 ],
-                bayangan
-                    .map(|s| [s.warna[0], s.warna[1], s.warna[2], s.alpha])
+                shadow
+                    .map(|s| [s.color[0], s.color[1], s.color[2], s.alpha])
                     .unwrap_or([0.0; 4]),
-                glow.map(|g| [g.warna[0], g.warna[1], g.warna[2], g.intensitas])
+                glow.map(|g| [g.color[0], g.color[1], g.color[2], g.intensity])
                     .unwrap_or([0.0; 4]),
-                [if rencana.blur.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                [if plan.blur.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             ];
             self.compose_data[o..o + 64].copy_from_slice(bytemuck::cast_slice(&floats));
             self.compose_data[o + 64..o + 80].copy_from_slice(bytemuck::cast_slice(region));
             slot += 1;
         }
 
-        let blur_len = jumlah_efek * 6 * BLUR_SLOT_STRIDE as usize;
-        let compose_len = jumlah_efek * COMPOSE_SLOT_STRIDE as usize;
+        let blur_len = effect_count * 6 * BLUR_SLOT_STRIDE as usize;
+        let compose_len = effect_count * COMPOSE_SLOT_STRIDE as usize;
         if blur_len > 0 {
             queue.write_buffer(&self.blur_ubo, 0, &self.blur_data[..blur_len]);
             queue.write_buffer(&self.compose_ubo, 0, &self.compose_data[..compose_len]);
         }
-        Ok(jumlah_efek)
+        Ok(effect_count)
     }
 
     pub(crate) fn blur_stride(&self) -> u32 {

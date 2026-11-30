@@ -1,19 +1,21 @@
 [package]
-name = "motion-render"
+name = "motix-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "motix"
+path = "src/main.rs"
+
 [dependencies]
 scene-core = { workspace = true }
-motion-text = { workspace = true }
-vello = { workspace = true }
-peniko = { workspace = true }
-wgpu = { workspace = true }
-pollster = { workspace = true }
-bytemuck = { workspace = true }
-png = { workspace = true }
-
-[dev-dependencies]
 scene-json = { workspace = true }
+motix-text = { workspace = true }
+motix-render = { workspace = true }
+motix-encode = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+pollster = { workspace = true }
+png = { workspace = true }
 serde_json = { workspace = true }

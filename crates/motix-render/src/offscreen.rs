@@ -1,11 +1,11 @@
-//! Renderer offscreen: membungkus [`SceneRenderer`] (Vello 0.12 + wgpu 30)
-//! dengan buffer readback ke RAM untuk `motion render` / `motion frame`.
+//! Offscreen renderer wrapping [`SceneRenderer`] with a GPU-to-CPU readback
+//! buffer for `motix render` and `motix frame`.
 
 use crate::frame::RenderError;
 use crate::renderer::SceneRenderer;
 use scene_core::Scene;
 
-/// Renderer offscreen: render ke kanvas internal Vello lalu baca hasilnya ke RAM.
+/// Renders scenes into an internal Vello canvas and reads back RGBA8 pixels to RAM.
 pub struct OffscreenRenderer {
     inner: SceneRenderer,
     readback: wgpu::Buffer,
@@ -13,37 +13,37 @@ pub struct OffscreenRenderer {
 }
 
 impl OffscreenRenderer {
-    /// Sama seperti [`new`] tetapi memblokir thread (dipakai CLI).
+    /// Blocking wrapper around [`Self::new`] for synchronous CLI workflows.
     pub fn new_blocking(canvas_w: u32, canvas_h: u32) -> Result<Self, RenderError> {
         pollster::block_on(Self::new(canvas_w, canvas_h))
     }
 
-    /// Buat renderer offscreen untuk kanvas berukuran tetap.
+    /// Initializes a headless GPU device and readback buffer for a fixed canvas size.
     pub async fn new(canvas_w: u32, canvas_h: u32) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::default();
         let adapter = wgpu::util::initialize_adapter_from_env_or_default(&instance, None)
             .await
             .map_err(|e| {
                 RenderError(format!(
-                    "tidak ditemukan adapter GPU (Vulkan/Metal/DX12/GL) pada mesin ini: {e}. \
-                     Pastikan driver terpasang, atau jalankan di server dengan GPU"
+                    "no GPU adapter (Vulkan/Metal/DX12/GL) found on this machine: {e}. \
+                     Install a GPU driver or configure a software Vulkan ICD (lavapipe)"
                 ))
             })?;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                label: Some("motion-render.device"),
+                label: Some("motix-render.device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: adapter.limits(),
                 ..Default::default()
             })
             .await
-            .map_err(|e| RenderError(format!("gagal membuat device GPU: {e}")))?;
+            .map_err(|e| RenderError(format!("failed to create GPU device: {e}")))?;
 
-        // Readback butuh bytes_per_row kelipatan 256.
+        // wgpu requires copy_texture_to_buffer bytes_per_row to be a multiple of 256.
         let bytes_per_row = (canvas_w * 4).div_ceil(256) * 256;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("motion-render.readback"),
+            label: Some("motix-render.readback"),
             size: (bytes_per_row * canvas_h) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -54,7 +54,7 @@ impl OffscreenRenderer {
         Ok(Self { inner, readback, bytes_per_row })
     }
 
-    /// Render satu frame pada detik `t`, hasil RGBA8 (baris atas dulu).
+    /// Renders a single frame at timestamp `t` and returns tight RGBA8 pixel data (top row first).
     pub fn render_frame(&mut self, scene: &Scene, t: f64) -> Result<Vec<u8>, RenderError> {
         let [cw, ch] = self.inner.canvas();
         self.inner.render_to_canvas(scene, t)?;
@@ -63,7 +63,7 @@ impl OffscreenRenderer {
             .inner
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("motion-render.readback.encoder"),
+                label: Some("motix-render.readback.encoder"),
             });
         encoder.copy_texture_to_buffer(
             self.inner.canvas_texture().as_image_copy(),
@@ -87,14 +87,14 @@ impl OffscreenRenderer {
         self.inner
             .device()
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| RenderError(format!("gagal menunggu GPU: {e}")))?;
+            .map_err(|e| RenderError(format!("GPU poll failed: {e}")))?;
         rx.recv()
-            .map_err(|_| RenderError("callback map_async hilang".into()))?
-            .map_err(|e| RenderError(format!("gagal memetakan buffer baca: {e}")))?;
+            .map_err(|_| RenderError("map_async callback dropped".into()))?
+            .map_err(|e| RenderError(format!("failed to map readback buffer: {e}")))?;
 
         let data = slice
             .get_mapped_range()
-            .map_err(|e| RenderError(format!("gagal membaca rentang buffer: {e}")))?;
+            .map_err(|e| RenderError(format!("failed to read mapped buffer range: {e}")))?;
         let row_bytes = (cw * 4) as usize;
         let mut out = Vec::with_capacity(row_bytes * ch as usize);
         if self.bytes_per_row as usize == row_bytes {

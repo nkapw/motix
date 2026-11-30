@@ -3,10 +3,10 @@ resolver = "2"
 members = [
     "crates/scene-core",
     "crates/scene-json",
-    "crates/motion-text",
-    "crates/motion-render",
-    "crates/motion-encode",
-    "crates/motion-cli",
+    "crates/motix-text",
+    "crates/motix-render",
+    "crates/motix-encode",
+    "crates/motix-cli",
 ]
 
 [workspace.package]
@@ -22,21 +22,21 @@ schemars = "1"
 thiserror = "2"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
-# Diselaraskan dengan ekosistem Linebender (vello 0.12 memakai wgpu 30 + peniko 0.6).
+# Aligned with the Linebender ecosystem (vello 0.12 uses wgpu 30 + peniko 0.6).
 wgpu = "30.0.0"
 vello = "0.12"
 peniko = "0.6"
 winit = "0.30"
 pollster = "0.4"
 
-# Teks (pure Rust, tanpa lib C, nol unsafe): layout/shaping/BiDi/line-breaking via parley,
-# introspeksi font & rasterisasi glyph via swash.
+# Pure-Rust text stack (no C dependencies, no unsafe): layout/shaping/BiDi/line-breaking via parley,
+# font introspection and glyph rasterization via swash.
 parley = { version = "0.13", default-features = false, features = ["std"] }
 swash = "0.2"
 
-# Krat inti dipakai ulang antar krat lewat versi workspace
+# Internal workspace crates
 scene-core = { path = "crates/scene-core" }
 scene-json = { path = "crates/scene-json" }
-motion-text = { path = "crates/motion-text" }
-motion-render = { path = "crates/motion-render" }
-motion-encode = { path = "crates/motion-encode" }
+motix-text = { path = "crates/motix-text" }
+motix-render = { path = "crates/motix-render" }
+motix-encode = { path = "crates/motix-encode" }

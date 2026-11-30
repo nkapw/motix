@@ -1,19 +1,19 @@
-//! Core GPU renderer (`SceneRenderer`) berbasis **Vello 0.12** + **wgpu 30** +
-//! compute shader efek kustom (`effects.wgsl`), dipakai bersama oleh jalur
-//! offscreen (`OffscreenRenderer`) maupun jendela pratinjau (`preview`).
+//! Core GPU renderer ([`SceneRenderer`]) built on **Vello 0.12**, **wgpu 30**,
+//! and custom post-processing compute shaders (`effects.wgsl`), shared by both
+//! offscreen rendering and the interactive preview window.
 
-use crate::effects::EfekResources;
+use crate::effects::EffectResources;
 use crate::frame::{
-    build_frame_with_cache, encode_layer_draw, warna_peniko, FrameItem, ImageCache, RenderError,
+    build_frame_with_cache, encode_layer_draw, to_peniko_color, FrameItem, ImageCache, RenderError,
 };
-use motion_text::TextEngine;
+use motix_text::TextEngine;
 use scene_core::Scene;
 use std::num::NonZeroUsize;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions};
 
-/// Core renderer terpadu: merender `Scene` ke kanvas internal `Rgba8Unorm`
-/// lewat Vello (+ rantai compute `effects`), lalu dapat dibaca balik (offscreen)
-/// atau di-blit dengan letterboxing ke permukaan jendela (`preview`).
+/// Unified GPU renderer that renders a [`Scene`] into an internal `Rgba8Unorm`
+/// canvas via Vello and optional effect compute passes, supporting both CPU
+/// readback and letterboxed presentation to a window surface.
 pub struct SceneRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -24,18 +24,18 @@ pub struct SceneRenderer {
     canvas_view: wgpu::TextureView,
     blit_pipeline: Option<wgpu::RenderPipeline>,
     blit_bg: Option<wgpu::BindGroup>,
-    teks: TextEngine,
+    text_engine: TextEngine,
     images: ImageCache,
-    /// Lazy-initialized: baru dialokasikan ketika frame pertama memiliki `effects`.
-    efek: Option<EfekResources>,
+    /// Lazily initialized on the first frame containing active effects.
+    effects: Option<EffectResources>,
 }
 
 impl SceneRenderer {
-    /// Bangun renderer inti pada `(device, queue)` yang sudah ada untuk kanvas
-    /// logis `canvas_w × canvas_h`.
+    /// Creates a renderer on an existing `(device, queue)` for a fixed logical
+    /// canvas of `canvas_w × canvas_h` pixels.
     ///
-    /// Bila `surface_format` diset `Some(fmt)` (mode preview), juga menyiapkan
-    /// pipeline blit ringan dari kanvas internal `Rgba8Unorm` ke `fmt`.
+    /// When `surface_format` is `Some(fmt)` (preview mode), also builds a blit
+    /// pipeline from the internal `Rgba8Unorm` canvas to `fmt`.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -55,10 +55,10 @@ impl SceneRenderer {
                 pipeline_cache: None,
             },
         )
-        .map_err(|e| RenderError(format!("gagal menginisialisasi renderer Vello: {e}")))?;
+        .map_err(|e| RenderError(format!("failed to initialize Vello renderer: {e}")))?;
 
         let canvas_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("motion-render.canvas"),
+            label: Some("motix-render.canvas"),
             size: wgpu::Extent3d { width: canvas_w, height: canvas_h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -74,7 +74,7 @@ impl SceneRenderer {
 
         let (blit_pipeline, blit_bg) = match surface_format {
             Some(fmt) => {
-                let (p, bg) = buat_blit_pipeline(&device, fmt, &canvas_view);
+                let (p, bg) = create_blit_pipeline(&device, fmt, &canvas_view);
                 (Some(p), Some(bg))
             }
             None => (None, None),
@@ -90,9 +90,9 @@ impl SceneRenderer {
             canvas_view,
             blit_pipeline,
             blit_bg,
-            teks: TextEngine::baru(),
-            images: ImageCache::baru(),
-            efek: None,
+            text_engine: TextEngine::new(),
+            images: ImageCache::new(),
+            effects: None,
         })
     }
 
@@ -112,19 +112,19 @@ impl SceneRenderer {
         &self.canvas_tex
     }
 
-    /// Render satu frame pada detik `t` ke kanvas internal `Rgba8Unorm`.
+    /// Renders a single frame at timestamp `t` into the internal `Rgba8Unorm` canvas.
     pub fn render_to_canvas(&mut self, scene: &Scene, t: f64) -> Result<[f32; 4], RenderError> {
         let [cw, ch] = self.canvas;
         if scene.width != cw || scene.height != ch {
             return Err(RenderError(format!(
-                "ukuran scene ({}x{}) tidak cocok dengan kanvas renderer ({cw}x{ch})",
+                "scene dimensions ({}x{}) do not match renderer canvas ({cw}x{ch})",
                 scene.width, scene.height
             )));
         }
 
-        let built = build_frame_with_cache(scene, t, &mut self.teks, &mut self.images)?;
+        let built = build_frame_with_cache(scene, t, &mut self.text_engine, &mut self.images)?;
         let bg = built.background;
-        let bg_peniko = warna_peniko(bg);
+        let bg_peniko = to_peniko_color(bg);
         let bg_wgpu = wgpu::Color {
             r: bg[0] as f64,
             g: bg[1] as f64,
@@ -132,13 +132,13 @@ impl SceneRenderer {
             a: bg[3] as f64,
         };
 
-        let ada_efek = built
+        let has_effects = built
             .items
             .iter()
-            .any(|it| matches!(it, FrameItem::Efek { .. }));
+            .any(|it| matches!(it, FrameItem::Effect { .. }));
 
-        if !ada_efek {
-            // Jalur cepat: satu render Vello penuh langsung ke `canvas_view`.
+        if !has_effects {
+            // Fast path: single Vello render pass directly into `canvas_view`.
             self.vello_scene.reset();
             for item in &built.items {
                 if let FrameItem::Run { layers } = item {
@@ -160,22 +160,25 @@ impl SceneRenderer {
                         antialiasing_method: AaConfig::Area,
                     },
                 )
-                .map_err(|e| RenderError(format!("gagal merender frame Vello: {e}")))?;
+                .map_err(|e| RenderError(format!("Vello frame render failed: {e}")))?;
             return Ok(bg);
         }
 
-        // Jalur efek: lazy-init sumber daya efek pada frame efek pertama.
-        if self.efek.is_none() {
-            self.efek = Some(EfekResources::baru(&self.device, cw, ch)?);
+        // Effect path: lazily allocate effect resources on first use.
+        if self.effects.is_none() {
+            self.effects = Some(EffectResources::new(&self.device, cw, ch)?);
         }
-        let efek = self.efek.as_mut().expect("efek baru saja diinisialisasi");
-        efek.unggah_uniform_frame(&self.queue, &built.items)?;
+        let effects = self
+            .effects
+            .as_mut()
+            .expect("effect resources were just initialized");
+        effects.upload_frame_uniforms(&self.queue, &built.items)?;
 
-        let blur_stride = efek.blur_stride();
-        let compose_stride = efek.compose_stride();
-        let transparan = peniko::Color::TRANSPARENT;
-        let mut pass_pertama = true;
-        let mut slot_efek = 0usize;
+        let blur_stride = effects.blur_stride();
+        let compose_stride = effects.compose_stride();
+        let transparent = peniko::Color::TRANSPARENT;
+        let mut first_pass = true;
+        let mut effect_slot = 0usize;
 
         for item in &built.items {
             match item {
@@ -189,30 +192,30 @@ impl SceneRenderer {
                             &self.device,
                             &self.queue,
                             &self.vello_scene,
-                            &efek.layer_view,
+                            &effects.layer_view,
                             &RenderParams {
-                                base_color: transparan,
+                                base_color: transparent,
                                 width: cw,
                                 height: ch,
                                 antialiasing_method: AaConfig::Area,
                             },
                         )
-                        .map_err(|e| RenderError(format!("gagal merender run Vello: {e}")))?;
+                        .map_err(|e| RenderError(format!("Vello run render failed: {e}")))?;
 
                     let mut encoder = self.device.create_command_encoder(
                         &wgpu::CommandEncoderDescriptor {
-                            label: Some("motion-render.run.composite"),
+                            label: Some("motix-render.run.composite"),
                         },
                     );
                     {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("motion-render.pass"),
+                            label: Some("motix-render.pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &self.canvas_view,
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: if pass_pertama {
+                                    load: if first_pass {
                                         wgpu::LoadOp::Clear(bg_wgpu)
                                     } else {
                                         wgpu::LoadOp::Load
@@ -225,19 +228,19 @@ impl SceneRenderer {
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
-                        pass.set_pipeline(&efek.composite_run_pipeline);
-                        pass.set_bind_group(0, &efek.composite_layer_bg, &[]);
+                        pass.set_pipeline(&effects.composite_run_pipeline);
+                        pass.set_bind_group(0, &effects.composite_layer_bg, &[]);
                         pass.draw(0..3, 0..1);
                     }
                     self.queue.submit(Some(encoder.finish()));
-                    pass_pertama = false;
+                    first_pass = false;
                 }
-                FrameItem::Efek { layer, rencana, region } => {
+                FrameItem::Effect { layer, plan, region } => {
                     let [rx0, ry0, rx1, ry1] = *region;
                     let rw = rx1 - rx0;
                     let rh = ry1 - ry0;
 
-                    // 1) Render lapisan tunggal via Vello ke `efek.layer_view` (transparan).
+                    // 1) Render isolated layer via Vello into transparent `effects.layer_view`.
                     self.vello_scene.reset();
                     encode_layer_draw(&mut self.vello_scene, layer);
                     self.vello
@@ -245,67 +248,73 @@ impl SceneRenderer {
                             &self.device,
                             &self.queue,
                             &self.vello_scene,
-                            &efek.layer_view,
+                            &effects.layer_view,
                             &RenderParams {
-                                base_color: transparan,
+                                base_color: transparent,
                                 width: cw,
                                 height: ch,
                                 antialiasing_method: AaConfig::Area,
                             },
                         )
-                        .map_err(|e| RenderError(format!("gagal merender lapisan efek Vello: {e}")))?;
+                        .map_err(|e| {
+                            RenderError(format!("Vello effect layer render failed: {e}"))
+                        })?;
 
-                    // 2) Rantai compute blur + compose (terbatas ke region) → komposit ke kanvas.
+                    // 2) Run compute blur/compose passes (bounded to region) and composite onto canvas.
                     let mut encoder = self.device.create_command_encoder(
                         &wgpu::CommandEncoderDescriptor {
-                            label: Some("motion-render.efek.encoder"),
+                            label: Some("motix-render.effect.encoder"),
                         },
                     );
                     {
                         let gx = rw.div_ceil(8);
                         let gy = rh.div_ceil(8);
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("motion-render.efek.compute"),
+                            label: Some("motix-render.effect.compute"),
                             timestamp_writes: None,
                         });
-                        let mut ofs = (slot_efek as u32) * 6 * blur_stride;
-                        cp.set_pipeline(&efek.blur_pipeline);
-                        if rencana.glow.is_some() {
-                            cp.set_bind_group(0, &efek.blur_bg_layer_a, &[ofs]);
+                        let mut ofs = (effect_slot as u32) * 6 * blur_stride;
+                        cp.set_pipeline(&effects.blur_pipeline);
+                        if plan.glow.is_some() {
+                            cp.set_bind_group(0, &effects.blur_bg_layer_a, &[ofs]);
                             cp.dispatch_workgroups(gx, gy, 1);
                             ofs += blur_stride;
-                            cp.set_bind_group(0, &efek.blur_bg_a_b, &[ofs]);
-                            cp.dispatch_workgroups(gx, gy, 1);
-                            ofs += blur_stride;
-                        }
-                        if rencana.blur.is_some() {
-                            cp.set_bind_group(0, &efek.blur_bg_layer_a, &[ofs]);
-                            cp.dispatch_workgroups(gx, gy, 1);
-                            ofs += blur_stride;
-                            cp.set_bind_group(0, &efek.blur_bg_a_d, &[ofs]);
+                            cp.set_bind_group(0, &effects.blur_bg_a_b, &[ofs]);
                             cp.dispatch_workgroups(gx, gy, 1);
                             ofs += blur_stride;
                         }
-                        if rencana.shadow.is_some() {
-                            cp.set_bind_group(0, &efek.blur_bg_layer_a, &[ofs]);
+                        if plan.blur.is_some() {
+                            cp.set_bind_group(0, &effects.blur_bg_layer_a, &[ofs]);
                             cp.dispatch_workgroups(gx, gy, 1);
                             ofs += blur_stride;
-                            cp.set_bind_group(0, &efek.blur_bg_a_e, &[ofs]);
+                            cp.set_bind_group(0, &effects.blur_bg_a_d, &[ofs]);
+                            cp.dispatch_workgroups(gx, gy, 1);
+                            ofs += blur_stride;
+                        }
+                        if plan.shadow.is_some() {
+                            cp.set_bind_group(0, &effects.blur_bg_layer_a, &[ofs]);
+                            cp.dispatch_workgroups(gx, gy, 1);
+                            ofs += blur_stride;
+                            cp.set_bind_group(0, &effects.blur_bg_a_e, &[ofs]);
                             cp.dispatch_workgroups(gx, gy, 1);
                         }
-                        cp.set_pipeline(&efek.compose_pipeline);
-                        cp.set_bind_group(0, &efek.compose_bg, &[(slot_efek as u32) * compose_stride]);
+                        cp.set_pipeline(&effects.compose_pipeline);
+                        cp.set_bind_group(
+                            0,
+                            &effects.compose_bg,
+                            &[(effect_slot as u32) * compose_stride],
+                        );
                         cp.dispatch_workgroups(gx, gy, 1);
                     }
                     {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("motion-render.pass"),
+                            label: Some("motix-render.pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &self.canvas_view,
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: if pass_pertama {
+                                    load: if first_pass {
                                         wgpu::LoadOp::Clear(bg_wgpu)
                                     } else {
                                         wgpu::LoadOp::Load
@@ -319,21 +328,21 @@ impl SceneRenderer {
                             multiview_mask: None,
                         });
                         pass.set_scissor_rect(rx0, ry0, rw, rh);
-                        pass.set_pipeline(&efek.composite_efek_pipeline);
-                        pass.set_bind_group(0, &efek.composite_efek_bg, &[]);
+                        pass.set_pipeline(&effects.composite_effect_pipeline);
+                        pass.set_bind_group(0, &effects.composite_effect_bg, &[]);
                         pass.draw(0..3, 0..1);
                     }
                     self.queue.submit(Some(encoder.finish()));
-                    pass_pertama = false;
-                    slot_efek += 1;
+                    first_pass = false;
+                    effect_slot += 1;
                 }
             }
         }
         Ok(bg)
     }
 
-    /// Render satu frame lalu blit ke permukaan jendela pratinjau dengan viewport
-    /// ber-letterbox yang menjaga rasio aspek scene.
+    /// Renders a frame and blits it onto a preview window surface using a
+    /// letterboxed viewport `[x, y, width, height]`.
     pub fn render_to_surface(
         &mut self,
         surface_view: &wgpu::TextureView,
@@ -344,17 +353,17 @@ impl SceneRenderer {
         let bg = self.render_to_canvas(scene, t)?;
         let (Some(pipeline), Some(bg_bind)) = (&self.blit_pipeline, &self.blit_bg) else {
             return Err(RenderError(
-                "SceneRenderer dibuat tanpa surface_format untuk blit preview".into(),
+                "SceneRenderer was created without a surface_format for preview blitting".into(),
             ));
         };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("motion-render.blit.encoder"),
+                label: Some("motix-render.blit.encoder"),
             });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("motion-render.blit.pass"),
+                label: Some("motix-render.blit.pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: surface_view,
                     depth_slice: None,
@@ -384,17 +393,17 @@ impl SceneRenderer {
     }
 }
 
-fn buat_blit_pipeline(
+fn create_blit_pipeline(
     device: &wgpu::Device,
     surface_format: wgpu::TextureFormat,
     canvas_view: &wgpu::TextureView,
 ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
-    let modul = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("motion-render.blit.shader"),
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("motix-render.blit.shader"),
         source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
     });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("motion-render.blit.bgl"),
+        label: Some("motix-render.blit.bgl"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -415,21 +424,21 @@ fn buat_blit_pipeline(
         ],
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("motion-render.blit.pl"),
+        label: Some("motix-render.blit.pl"),
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("motion-render.blit.pipeline"),
+        label: Some("motix-render.blit.pipeline"),
         layout: Some(&pl),
         vertex: wgpu::VertexState {
-            module: &modul,
+            module: &shader,
             entry_point: Some("vs_composite"),
             compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
-            module: &modul,
+            module: &shader,
             entry_point: Some("fs_composite"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
@@ -448,14 +457,14 @@ fn buat_blit_pipeline(
         cache: None,
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("motion-render.blit.sampler"),
+        label: Some("motix-render.blit.sampler"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
     });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("motion-render.blit.bg"),
+        label: Some("motix-render.blit.bg"),
         layout: &bgl,
         entries: &[
             wgpu::BindGroupEntry {

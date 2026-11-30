@@ -1,5 +1,5 @@
-//! audio — dekoder WAV murni Rust + fallback ffmpeg untuk format lain, serta
-//! mixer multi-track frame-exact (48 kHz stereo `f32`) untuk muxing AAC ke MP4.
+//! Pure-Rust WAV decoder, `ffmpeg` fallback decoder for non-WAV formats, and
+//! frame-exact 48 kHz stereo `f32` multi-track audio mixer for AAC muxing.
 
 use crate::EncodeError;
 use scene_core::AudioTrack;
@@ -7,12 +7,12 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 
-/// Sample rate standar output audio (48 kHz stereo).
+/// Standard output audio sample rate (48 kHz).
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Jumlah kanal output (stereo).
+/// Output channel count (stereo).
 pub const CHANNELS: usize = 2;
 
-/// Buffer PCM stereo terinterleave (`[L0, R0, L1, R1, ...]`) pada `sample_rate`.
+/// Interleaved stereo PCM buffer (`[L0, R0, L1, R1, ...]`) at `sample_rate`.
 #[derive(Debug, Clone)]
 pub struct AudioBuffer {
     pub sample_rate: u32,
@@ -20,30 +20,31 @@ pub struct AudioBuffer {
 }
 
 impl AudioBuffer {
-    /// Jumlah frame audio (pasangan L/R).
+    /// Returns the number of stereo sample frames (L/R pairs).
     pub fn frame_count(&self) -> usize {
         self.samples.len() / CHANNELS
     }
 }
 
-/// Decode file audio menjadi stereo `f32` pada [`SAMPLE_RATE`].
-/// File `.wav` didekode langsung secara pure Rust (deterministik, tanpa subprocess);
-/// format lain (`.mp3`/`.aac`/`.ogg`/`.flac`) didekode lewat `ffmpeg`.
+/// Decodes an audio file into interleaved stereo `f32` at [`SAMPLE_RATE`].
+///
+/// `.wav` files are decoded natively in pure Rust; other formats (`.mp3`,
+/// `.aac`, `.ogg`, `.flac`) fall back to `ffmpeg`.
 pub fn decode_audio_file(path: &str) -> Result<AudioBuffer, EncodeError> {
     let bytes = std::fs::read(path)
-        .map_err(|e| EncodeError(format!("tidak bisa membaca file audio '{path}': {e}")))?;
+        .map_err(|e| EncodeError(format!("cannot read audio file '{path}': {e}")))?;
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         let wav = decode_wav_bytes(&bytes)
-            .map_err(|e| EncodeError(format!("audio WAV '{path}': {e}")))?;
+            .map_err(|e| EncodeError(format!("WAV audio '{path}': {e}")))?;
         return Ok(resample_stereo(&wav, SAMPLE_RATE));
     }
     decode_via_ffmpeg(path)
 }
 
-/// Decode WAV (PCM 16-bit signed atau IEEE float 32-bit, mono/stereo) secara pure Rust.
+/// Decodes a RIFF/WAVE buffer (signed 16-bit PCM or 32-bit IEEE float, mono or stereo).
 pub fn decode_wav_bytes(data: &[u8]) -> Result<AudioBuffer, String> {
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return Err("bukan header RIFF/WAVE yang sah".into());
+        return Err("invalid RIFF/WAVE header".into());
     }
     let mut pos = 12usize;
     let mut audio_format = 0u16;
@@ -57,12 +58,12 @@ pub fn decode_wav_bytes(data: &[u8]) -> Result<AudioBuffer, String> {
         let chunk_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
         if pos + chunk_size > data.len() {
-            return Err("chunk WAV terpotong".into());
+            return Err("truncated WAV chunk".into());
         }
         let body = &data[pos..pos + chunk_size];
         if chunk_id == b"fmt " {
             if body.len() < 16 {
-                return Err("chunk fmt WAV terlalu pendek".into());
+                return Err("WAV fmt chunk is too short".into());
             }
             audio_format = u16::from_le_bytes(body[0..2].try_into().unwrap());
             num_channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
@@ -71,14 +72,14 @@ pub fn decode_wav_bytes(data: &[u8]) -> Result<AudioBuffer, String> {
         } else if chunk_id == b"data" {
             pcm_data = Some(body);
         }
-        // Chunk WAV berukuran ganjil punya 1 byte pad.
+        // Odd-sized RIFF chunks include a 1-byte pad.
         pos += chunk_size + (chunk_size & 1);
     }
 
-    let raw = pcm_data.ok_or("chunk `data` tidak ditemukan pada WAV")?;
+    let raw = pcm_data.ok_or("WAV `data` chunk not found")?;
     if sample_rate == 0 || (num_channels != 1 && num_channels != 2) {
         return Err(format!(
-            "format WAV tidak didukung: {num_channels} kanal @{sample_rate}Hz (dukung mono/stereo)"
+            "unsupported WAV format: {num_channels} channels @{sample_rate}Hz (mono/stereo supported)"
         ));
     }
 
@@ -118,7 +119,7 @@ pub fn decode_wav_bytes(data: &[u8]) -> Result<AudioBuffer, String> {
         }
         _ => {
             return Err(format!(
-                "encoding WAV tidak didukung (format={audio_format}, {bits_per_sample}-bit; pakai PCM 16-bit atau Float 32-bit)"
+                "unsupported WAV encoding (format={audio_format}, {bits_per_sample}-bit; expected PCM 16-bit or Float 32-bit)"
             ));
         }
     }
@@ -146,26 +147,24 @@ fn decode_via_ffmpeg(path: &str) -> Result<AudioBuffer, EncodeError> {
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| {
-            EncodeError(format!(
-                "gagal menjalankan ffmpeg untuk mendekode audio '{path}': {e}"
-            ))
+            EncodeError(format!("failed to spawn ffmpeg to decode audio '{path}': {e}"))
         })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(EncodeError(format!(
-            "ffmpeg gagal mendekode audio '{path}': {}",
+            "ffmpeg failed to decode audio '{path}': {}",
             err.trim()
         )));
     }
     let count = out.stdout.len() / 4;
     let mut samples = Vec::with_capacity(count);
-    for chunk in out.stdout.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in out.stdout.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(chunk));
     }
     Ok(AudioBuffer { sample_rate: SAMPLE_RATE, samples })
 }
 
-/// Resampling linear deterministik ke `target_rate` stereo.
+/// Deterministically resamples an interleaved stereo buffer via linear interpolation.
 pub fn resample_stereo(src: &AudioBuffer, target_rate: u32) -> AudioBuffer {
     if src.sample_rate == target_rate || src.samples.is_empty() {
         return AudioBuffer {
@@ -191,9 +190,9 @@ pub fn resample_stereo(src: &AudioBuffer, target_rate: u32) -> AudioBuffer {
     AudioBuffer { sample_rate: target_rate, samples: out }
 }
 
-/// Campur beberapa klip audio ke satu buffer stereo `SAMPLE_RATE` sepanjang
-/// `total_duration` detik (frame-exact: offset `start`, `trim_start`, `duration`,
-/// `volume`, `fade_in`, `fade_out`, dan clamping aman `[-1.0, 1.0]`).
+/// Mixes multiple audio clips into a single stereo [`SAMPLE_RATE`] buffer of
+/// `total_duration` seconds with sample-accurate `start`, `trim_start`,
+/// `duration`, `volume`, `fade_in`, `fade_out`, and `[-1.0, 1.0]` clamping.
 pub fn mix_buffers(clips: &[(&AudioTrack, &AudioBuffer)], total_duration: f64) -> AudioBuffer {
     let total_frames = ((total_duration.max(0.0) * SAMPLE_RATE as f64).round() as usize).max(1);
     let mut mix = vec![0.0f32; total_frames * CHANNELS];
@@ -229,8 +228,8 @@ pub fn mix_buffers(clips: &[(&AudioTrack, &AudioBuffer)], total_duration: f64) -
                 gain *= i as f32 / fade_in_frames as f32;
             }
             if fade_out_frames > 0 && i + fade_out_frames >= clip_frames {
-                let sisa = clip_frames.saturating_sub(i);
-                gain *= sisa as f32 / fade_out_frames as f32;
+                let remaining = clip_frames.saturating_sub(i);
+                gain *= remaining as f32 / fade_out_frames as f32;
             }
             let s_idx = (trim_frames + i) * 2;
             let d_idx = (dst_start + i) * 2;
@@ -245,7 +244,7 @@ pub fn mix_buffers(clips: &[(&AudioTrack, &AudioBuffer)], total_duration: f64) -
     AudioBuffer { sample_rate: SAMPLE_RATE, samples: mix }
 }
 
-/// Muat dan campur seluruh `AudioTrack` dari disk.
+/// Decodes and mixes all [`AudioTrack`] entries from disk.
 pub fn mix_audio_tracks(
     tracks: &[AudioTrack],
     total_duration: f64,
@@ -258,10 +257,10 @@ pub fn mix_audio_tracks(
     Ok(mix_buffers(&pairs, total_duration))
 }
 
-/// Tulis `AudioBuffer` stereo ke file WAV PCM 16-bit untuk di-mux oleh `ffmpeg`.
-pub fn tulis_wav_i16(path: &str, buf: &AudioBuffer) -> Result<(), EncodeError> {
+/// Writes an interleaved stereo [`AudioBuffer`] as a 16-bit PCM WAV file for `ffmpeg` muxing.
+pub fn write_wav_i16(path: &str, buf: &AudioBuffer) -> Result<(), EncodeError> {
     let file = File::create(path)
-        .map_err(|e| EncodeError(format!("gagal membuat WAV sementara '{path}': {e}")))?;
+        .map_err(|e| EncodeError(format!("failed to create temporary WAV '{path}': {e}")))?;
     let mut w = BufWriter::new(file);
     let data_bytes = (buf.samples.len() * 2) as u32;
     let riff_size = 36 + data_bytes;
@@ -283,15 +282,15 @@ pub fn tulis_wav_i16(path: &str, buf: &AudioBuffer) -> Result<(), EncodeError> {
     hdr.extend_from_slice(b"data");
     hdr.extend_from_slice(&data_bytes.to_le_bytes());
     w.write_all(&hdr)
-        .map_err(|e| EncodeError(format!("gagal menulis header WAV: {e}")))?;
+        .map_err(|e| EncodeError(format!("failed to write WAV header: {e}")))?;
 
     for &s in &buf.samples {
         let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         w.write_all(&q.to_le_bytes())
-            .map_err(|e| EncodeError(format!("gagal menulis sampel WAV: {e}")))?;
+            .map_err(|e| EncodeError(format!("failed to write WAV sample: {e}")))?;
     }
     w.flush()
-        .map_err(|e| EncodeError(format!("gagal flush WAV: {e}")))?;
+        .map_err(|e| EncodeError(format!("failed to flush WAV: {e}")))?;
     Ok(())
 }
 
@@ -300,28 +299,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wav_roundtrip_tulis_dan_decode_ulang() {
+    fn wav_roundtrip_write_and_decode() {
         let path = std::env::temp_dir()
-            .join(format!("motion-audio-test-{}.wav", std::process::id()));
+            .join(format!("motix-audio-test-{}.wav", std::process::id()));
         let path_str = path.to_string_lossy().into_owned();
         let src = AudioBuffer {
             sample_rate: SAMPLE_RATE,
             samples: vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0],
         };
-        tulis_wav_i16(&path_str, &src).unwrap();
+        write_wav_i16(&path_str, &src).unwrap();
         let dec = decode_audio_file(&path_str).unwrap();
         assert_eq!(dec.sample_rate, SAMPLE_RATE);
         assert_eq!(dec.samples.len(), src.samples.len());
         for (a, b) in src.samples.iter().zip(dec.samples.iter()) {
-            assert!((a - b).abs() < 1e-3, "selisih sampel terlalu besar: {a} vs {b}");
+            assert!((a - b).abs() < 1e-3, "sample delta too large: {a} vs {b}");
         }
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn mix_offset_volume_dan_fade_tepat_sampel() {
-        // Klip 1 detik bernilai konstan 0.5 pada stereo 48 kHz.
-        let klip_buf = AudioBuffer {
+    fn mix_applies_offset_volume_and_fade_sample_accurately() {
+        let clip_buf = AudioBuffer {
             sample_rate: SAMPLE_RATE,
             samples: vec![0.5; SAMPLE_RATE as usize * 2],
         };
@@ -334,14 +332,14 @@ mod tests {
             fade_in: 0.1,
             fade_out: 0.0,
         };
-        let mixed = mix_buffers(&[(&track, &klip_buf)], 1.5);
+        let mixed = mix_buffers(&[(&track, &clip_buf)], 1.5);
         assert_eq!(mixed.frame_count(), (1.5 * SAMPLE_RATE as f64) as usize);
-        // Sebelum start (t=0.25s) harus sunyi 0.0.
+        // Before start (t = 0.25s): silent.
         assert_eq!(mixed.samples[(0.25 * SAMPLE_RATE as f64) as usize * 2], 0.0);
-        // Di tengah klip (t=0.75s, setelah fade_in selesai): 0.5 * 0.8 = 0.4.
+        // Mid-clip (t = 0.75s, after fade_in): 0.5 * 0.8 = 0.4.
         let mid = mixed.samples[(0.75 * SAMPLE_RATE as f64) as usize * 2];
         assert!((mid - 0.4).abs() < 1e-5, "mid: {mid}");
-        // Setelah klip berakhir (t=1.25s) kembali sunyi 0.0.
+        // After clip end (t = 1.25s): silent.
         assert_eq!(mixed.samples[(1.25 * SAMPLE_RATE as f64) as usize * 2], 0.0);
     }
 }

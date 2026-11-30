@@ -1,66 +1,62 @@
-//! Partikel deterministik — fungsi murni dari waktu `t`, tanpa state antar frame.
+//! Closed-form deterministic particle simulation with no inter-frame state.
 //!
-//! Keputusan desain (lihat context.md §4): prinsip proyek adalah
-//! `render(scene, t) -> RGBA` sebagai fungsi murni. Simulasi partikel berbasis
-//! storage buffer (state GPU antar frame) melanggar prinsip itu dan tidak bisa
-//! diuji di `cargo test`, jadi partikel dihitung **closed-form**: partikel ke-i
-//! lahir di detik `i / rate`, dan seluruh keadaannya (posisi, ukuran, warna,
-//! alpha) adalah rumus tertutup dari `t`. Angka acak per partikel datang dari
-//! **hash integer deterministik** `(seed, indeks)` — bukan PRNG ber-state —
-//! sehingga urutan evaluasi tidak berpengaruh dan hasilnya identik
-//! byte-per-byte di mesin mana pun.
+//! Particle `i` is emitted at `birth_t = i / rate`, and its kinematics, size,
+//! color, and alpha are computed analytically from `t - birth_t`. Per-particle
+//! variation uses a stateless SplitMix64 integer hash of `(seed, i)` so results
+//! are bit-identical across platforms and evaluation orders.
 
-/// Batas jumlah partikel hidup (`rate * life + 1`); divalidasi scene-json.
-pub const PARTIKEL_MAKS: u32 = 20_000;
+/// Maximum number of simultaneously alive particles (`rate * life + 1`),
+/// enforced during upfront validation in `scene-json`.
+pub const MAX_PARTICLES: u32 = 20_000;
 
-/// Parameter partikel yang sudah diresolusi (warna sudah diparse dari hex).
+/// Resolved particle emitter parameters with parsed RGBA colors.
 #[derive(Debug, Clone)]
 pub struct ParticleSpec {
-    /// Partikel baru per detik.
+    /// Emission rate in particles per second.
     pub rate: f32,
-    /// Umur partikel dalam detik.
+    /// Particle lifetime in seconds.
     pub life: f32,
-    /// Laju awal minimum (piksel/detik).
+    /// Minimum initial speed in pixels per second.
     pub speed_min: f32,
-    /// Laju awal maksimum (piksel/detik).
+    /// Maximum initial speed in pixels per second.
     pub speed_max: f32,
-    /// Arah dasar dalam derajat layar (0 = kanan, -90 = ke atas).
+    /// Base emission angle in screen degrees (`0` = right, `-90` = up).
     pub angle_deg: f32,
-    /// Sebaran acak di sekitar arah dasar (derajat, penuh dua sisi).
+    /// Symmetric angular spread around `angle_deg` in degrees (`±spread_deg`).
     pub spread_deg: f32,
-    /// Ukuran saat lahir (piksel).
+    /// Radius at birth in pixels.
     pub size_start: f32,
-    /// Ukuran saat mati (piksel).
+    /// Radius at end of life in pixels.
     pub size_end: f32,
-    /// Percepatan konstan [x, y] piksel/detik².
+    /// Constant acceleration `[x, y]` in pixels per second squared.
     pub gravity: [f32; 2],
-    /// Warna RGBA saat lahir.
+    /// Straight RGBA color at birth.
     pub color_start: [f32; 4],
-    /// Warna RGBA saat mati.
+    /// Straight RGBA color at end of life.
     pub color_end: [f32; 4],
-    /// Kelembutan tepi tambahan (piksel); 0 = lingkaran tegas.
+    /// Edge softness factor (`0` = hard circle).
     pub softness: f32,
-    /// Benih hash — ganti untuk variasi pola berbeda.
+    /// Deterministic hash seed for pattern variation.
     pub seed: u32,
 }
 
-/// Satu partikel hidup pada waktu `t` (posisi pusat, warna RGBA lurus).
+/// A live particle sampled at time `t`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Partikel {
+pub struct Particle {
     pub pos: [f32; 2],
-    pub ukuran: f32,
-    /// RGBA lurus (alpha sudah termasuk fade in/out dan alpha warna akhir).
-    pub warna: [f32; 4],
-    pub kelembutan: f32,
+    pub size: f32,
+    /// Straight RGBA color with fade-in/out alpha applied.
+    pub color: [f32; 4],
+    pub softness: f32,
 }
 
-/// Hash 64-bit deterministik dua kata (murni operasi integer, lintas platform).
-pub fn hash_pasangan(a: u64, b: u64) -> u64 {
-    campur64(a ^ b.wrapping_add(0x9e37_79b9_7f4a_7c15))
+/// Deterministic 64-bit integer hash of two words.
+pub fn hash_pair(a: u64, b: u64) -> u64 {
+    mix64(a ^ b.wrapping_add(0x9e37_79b9_7f4a_7c15))
 }
 
-/// SplitMix64 finalizer — bijaksana (well-mixed), operasi integer murni.
-fn campur64(mut x: u64) -> u64 {
+/// SplitMix64 finalizer using pure integer arithmetic.
+fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
     x ^= x >> 33;
     x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
@@ -70,65 +66,66 @@ fn campur64(mut x: u64) -> u64 {
     x
 }
 
-/// 24 bit atas hash → f32 di [0, 1). Presisi cukup untuk variasi visual.
-fn fraksi(h: u64) -> f32 {
+/// Maps the upper 24 bits of a hash into `[0.0, 1.0)`.
+fn unit_float(h: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Kumpulkan semua partikel hidup pada detik `t` dengan posisi emisi tetap —
-/// murni, deterministik.
-pub fn sampel_partikel(spec: &ParticleSpec, origin: [f32; 2], t: f64) -> Vec<Partikel> {
-    sampel_partikel_jejak(spec, |_| origin, t)
+/// Samples all live particles at time `t` from a stationary emitter origin.
+pub fn sample_particles(spec: &ParticleSpec, origin: [f32; 2], t: f64) -> Vec<Particle> {
+    sample_particles_with_trail(spec, |_| origin, t)
 }
 
-/// Kumpulkan semua partikel hidup pada detik `t` dengan posisi emisi dievaluasi
-/// pada waktu lahir tiap partikel (`birth_t = i / rate`) — sehingga emitter
-/// yang bergerak meninggalkan jejak (trail) alami tanpa kehilangan sifat
-/// closed-form deterministik.
-pub fn sampel_partikel_jejak<F>(spec: &ParticleSpec, origin_saat: F, t: f64) -> Vec<Partikel>
+/// Samples all live particles at time `t`, evaluating the emitter origin at
+/// each particle's birth timestamp (`birth_t = i / rate`) so moving emitters
+/// produce natural trails while remaining closed-form and deterministic.
+pub fn sample_particles_with_trail<F>(
+    spec: &ParticleSpec,
+    origin_at: F,
+    t: f64,
+) -> Vec<Particle>
 where
     F: Fn(f64) -> [f32; 2],
 {
     let rate = (spec.rate.max(1e-6)) as f64;
     let life = spec.life as f64;
-    // Partikel ke-i hidup saat lahir = i/rate memenuhi 0 <= t - lahir <= life.
-    let i_awal = (((t - life) * rate).ceil().max(0.0)) as u64;
-    let i_akhir = ((t * rate).floor().max(0.0)) as u64;
+    // Particle i is alive when 0 <= t - i / rate <= life.
+    let i_start = (((t - life) * rate).ceil().max(0.0)) as u64;
+    let i_end = ((t * rate).floor().max(0.0)) as u64;
     let mut out = Vec::new();
     let seed = spec.seed as u64;
-    for i in i_awal..=i_akhir {
+    for i in i_start..=i_end {
         let birth_t = i as f64 / rate;
         let age = t - birth_t;
         if !(0.0..=life).contains(&age) {
             continue;
         }
-        let origin = origin_saat(birth_t);
+        let origin = origin_at(birth_t);
         let u = (age / life) as f32;
-        // Tiga kata acak bebas per partikel dari benih yang berbeda.
-        let r_sudut = fraksi(hash_pasangan(seed, i));
-        let r_kec = fraksi(hash_pasangan(seed ^ 0x1234_5678_9abc_def0, i));
-        let r_fase = fraksi(hash_pasangan(seed.wrapping_add(0x0abc_de12), i));
-        let sudut = (spec.angle_deg + (r_sudut - 0.5) * 2.0 * spec.spread_deg).to_radians();
-        let kec = spec.speed_min + (spec.speed_max - spec.speed_min) * r_kec;
-        let (sin, cos) = sudut.sin_cos();
+        let r_angle = unit_float(hash_pair(seed, i));
+        let r_speed = unit_float(hash_pair(seed ^ 0x1234_5678_9abc_def0, i));
+        let r_phase = unit_float(hash_pair(seed.wrapping_add(0x0abc_de12), i));
+        let angle = (spec.angle_deg + (r_angle - 0.5) * 2.0 * spec.spread_deg).to_radians();
+        let speed = spec.speed_min + (spec.speed_max - spec.speed_min) * r_speed;
+        let (sin, cos) = angle.sin_cos();
         let ag = age as f32;
         let pos = [
-            origin[0] + cos * kec * ag + 0.5 * spec.gravity[0] * ag * ag,
-            origin[1] + sin * kec * ag + 0.5 * spec.gravity[1] * ag * ag,
+            origin[0] + cos * speed * ag + 0.5 * spec.gravity[0] * ag * ag,
+            origin[1] + sin * speed * ag + 0.5 * spec.gravity[1] * ag * ag,
         ];
-        let ukuran = spec.size_start + (spec.size_end - spec.size_start) * u;
-        let alpha_anim = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0) * (0.85 + 0.15 * r_fase);
-        let warna = [
+        let size = spec.size_start + (spec.size_end - spec.size_start) * u;
+        let alpha_anim = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0) * (0.85 + 0.15 * r_phase);
+        let color = [
             lerp_f(spec.color_start[0], spec.color_end[0], u),
             lerp_f(spec.color_start[1], spec.color_end[1], u),
             lerp_f(spec.color_start[2], spec.color_end[2], u),
             lerp_f(spec.color_start[3], spec.color_end[3], u) * alpha_anim,
         ];
-        out.push(Partikel {
+        out.push(Particle {
             pos,
-            ukuran,
-            warna,
-            kelembutan: spec.softness,
+            size,
+            color,
+            softness: spec.softness,
         });
     }
     out
@@ -142,7 +139,7 @@ fn lerp_f(a: f32, b: f32, p: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn spec_baku() -> ParticleSpec {
+    fn default_spec() -> ParticleSpec {
         ParticleSpec {
             rate: 10.0,
             life: 1.0,
@@ -161,114 +158,115 @@ mod tests {
     }
 
     #[test]
-    fn hash_dan_fraksi_deterministik_dalam_rentang() {
-        // Murni operasi integer: hasil wajib sama di panggilan mana pun.
+    fn hash_and_unit_float_are_deterministic_and_bounded() {
         for i in 0..64u64 {
-            let h = hash_pasangan(0xdead_beef, i);
-            assert_eq!(h, hash_pasangan(0xdead_beef, i));
-            let f = fraksi(h);
-            assert!((0.0..1.0).contains(&f), "fraksi {f} di luar [0,1)");
+            let h = hash_pair(0xdead_beef, i);
+            assert_eq!(h, hash_pair(0xdead_beef, i));
+            let f = unit_float(h);
+            assert!((0.0..1.0).contains(&f), "unit float {f} outside [0, 1)");
         }
     }
 
     #[test]
-    fn hasil_dua_panggilan_identik_bit_per_bit() {
-        let spec = spec_baku();
-        let a = sampel_partikel(&spec, [100.0, 200.0], 1.234);
-        let b = sampel_partikel(&spec, [100.0, 200.0], 1.234);
+    fn repeated_sampling_is_bit_identical() {
+        let spec = default_spec();
+        let a = sample_particles(&spec, [100.0, 200.0], 1.234);
+        let b = sample_particles(&spec, [100.0, 200.0], 1.234);
         assert_eq!(a.len(), b.len());
         for (pa, pb) in a.iter().zip(b.iter()) {
             assert_eq!(pa.pos[0].to_bits(), pb.pos[0].to_bits());
             assert_eq!(pa.pos[1].to_bits(), pb.pos[1].to_bits());
-            assert_eq!(pa.ukuran.to_bits(), pb.ukuran.to_bits());
-            assert_eq!(pa.warna, pb.warna);
+            assert_eq!(pa.size.to_bits(), pb.size.to_bits());
+            assert_eq!(pa.color, pb.color);
         }
     }
 
     #[test]
-    fn jendela_partikel_mengikuti_rate_dan_life() {
-        let spec = spec_baku(); // rate 10/s, life 1 s
-        // t = 2.0: hidup i = 10..=20 -> 11 partikel.
-        assert_eq!(sampel_partikel(&spec, [0.0, 0.0], 2.0).len(), 11);
-        // t = 0.05: hanya i = 0.
-        assert_eq!(sampel_partikel(&spec, [0.0, 0.0], 0.05).len(), 1);
-        // Sebelum kehidupan pertama? t >= 0 selalu punya i = 0 (lahir di 0).
-        // t = 0 → 1 partikel berumur 0 (alpha anim = 0).
-        let d0 = sampel_partikel(&spec, [0.0, 0.0], 0.0);
+    fn active_window_follows_rate_and_life() {
+        let spec = default_spec(); // rate 10/s, life 1s
+        // t = 2.0: live indices i = 10..=20 -> 11 particles.
+        assert_eq!(sample_particles(&spec, [0.0, 0.0], 2.0).len(), 11);
+        // t = 0.05: only i = 0.
+        assert_eq!(sample_particles(&spec, [0.0, 0.0], 0.05).len(), 1);
+        // t = 0.0: 1 particle at age 0 with zero fade-in alpha.
+        let d0 = sample_particles(&spec, [0.0, 0.0], 0.0);
         assert_eq!(d0.len(), 1);
-        assert_eq!(d0[0].warna[3], 0.0);
+        assert_eq!(d0[0].color[3], 0.0);
     }
 
     #[test]
-    fn kinematika_tanpa_sebaran_sesuai_rumus() {
-        let mut spec = spec_baku();
-        spec.spread_deg = 0.0; // arah persis -90° (ke atas layar, y ke bawah)
+    fn zero_spread_kinematics_match_closed_form() {
+        let mut spec = default_spec();
+        spec.spread_deg = 0.0; // straight up (-90 deg, y-down canvas)
         spec.speed_min = 100.0;
         spec.speed_max = 100.0;
         spec.gravity = [0.0, 0.0];
-        spec.rate = 2.0; // t=1.25: i=1 lahir 0.5 (age 0.75), i=2 lahir 1.0 (age 0.25)
-        let p = &sampel_partikel(&spec, [500.0, 400.0], 1.25)[0]; // age = 0.75
+        spec.rate = 2.0; // t=1.25: i=1 born at 0.5 (age 0.75)
+        let p = &sample_particles(&spec, [500.0, 400.0], 1.25)[0];
         assert!((p.pos[0] - 500.0).abs() < 1e-4, "x: {}", p.pos[0]);
-        // y = 400 + sin(-90°)*100*0.75 = 400 - 75
         assert!((p.pos[1] - 325.0).abs() < 1e-4, "y: {}", p.pos[1]);
-        // Gravity 160 px/s², tanpa laju awal: y = 400 + 0.5*160*0.75²
+
         spec.speed_min = 0.0;
         spec.speed_max = 0.0;
         spec.gravity = [0.0, 160.0];
-        let g = &sampel_partikel(&spec, [500.0, 400.0], 1.25)[0];
-        let y_harapan = 400.0 + 0.5 * 160.0 * 0.75_f32 * 0.75;
-        assert!((g.pos[1] - y_harapan).abs() < 1e-3, "y: {} vs {}", g.pos[1], y_harapan);
+        let g = &sample_particles(&spec, [500.0, 400.0], 1.25)[0];
+        let expected_y = 400.0 + 0.5 * 160.0 * 0.75_f32 * 0.75;
+        assert!(
+            (g.pos[1] - expected_y).abs() < 1e-3,
+            "y: {} vs {}",
+            g.pos[1],
+            expected_y
+        );
     }
 
     #[test]
-    fn ukuran_dan_warna_terinterpolasi_sepanjang_umur() {
-        let mut spec = spec_baku();
+    fn size_and_color_interpolate_over_lifetime() {
+        let mut spec = default_spec();
         spec.spread_deg = 0.0;
         spec.speed_min = 0.0;
         spec.speed_max = 0.0;
         spec.gravity = [0.0, 0.0];
-        spec.rate = 1.0; // partikel 0 lahir di t=0
-        // age = life = 1.0 → tepat mati? kondisi age <= life → masih ada, u = 1.
-        let akhir = &sampel_partikel(&spec, [0.0, 0.0], 1.0)[0];
-        assert!((akhir.ukuran - spec.size_end).abs() < 1e-6);
-        assert!((akhir.warna[2] - spec.color_end[2]).abs() < 1e-6);
-        // Setengah umur: ukuran di tengah, alpha anim mendekati maksimum.
-        let tengah = &sampel_partikel(&spec, [0.0, 0.0], 0.5)[0];
-        assert!((tengah.ukuran - 3.5).abs() < 1e-6, "ukuran: {}", tengah.ukuran);
-        assert!(tengah.warna[3] > 0.9, "alpha tengah: {}", tengah.warna[3]);
+        spec.rate = 1.0;
+
+        let end = &sample_particles(&spec, [0.0, 0.0], 1.0)[0];
+        assert!((end.size - spec.size_end).abs() < 1e-6);
+        assert!((end.color[2] - spec.color_end[2]).abs() < 1e-6);
+
+        let mid = &sample_particles(&spec, [0.0, 0.0], 0.5)[0];
+        assert!((mid.size - 3.5).abs() < 1e-6, "size: {}", mid.size);
+        assert!(mid.color[3] > 0.9, "mid alpha: {}", mid.color[3]);
     }
 
     #[test]
-    fn seed_berbeda_memberi_pola_berbeda() {
-        let mut a = spec_baku();
-        let mut b = spec_baku();
+    fn different_seeds_produce_different_patterns() {
+        let mut a = default_spec();
+        let mut b = default_spec();
         a.spread_deg = 90.0;
         b.spread_deg = 90.0;
         b.seed = 99;
-        let pa = sampel_partikel(&a, [0.0, 0.0], 0.4);
-        let pb = sampel_partikel(&b, [0.0, 0.0], 0.4);
+        let pa = sample_particles(&a, [0.0, 0.0], 0.4);
+        let pb = sample_particles(&b, [0.0, 0.0], 0.4);
         assert_eq!(pa.len(), pb.len());
-        let beda = pa
+        let diff_count = pa
             .iter()
             .zip(pb.iter())
             .filter(|(x, y)| (x.pos[0] - y.pos[0]).abs() > 1e-3)
             .count();
-        assert!(beda > 0, "seed berbeda harus menggeser posisi");
+        assert!(diff_count > 0, "distinct seeds should shift positions");
     }
 
     #[test]
-    fn emitter_bergerak_meninggalkan_jejak_berdasarkan_waktu_lahir() {
-        let mut spec = spec_baku();
-        spec.rate = 2.0; // lahir di t=0.0, 0.5, 1.0
+    fn moving_emitter_leaves_birth_time_trail() {
+        let mut spec = default_spec();
+        spec.rate = 2.0; // born at t=0.0, 0.5, 1.0
         spec.life = 1.5;
         spec.speed_min = 0.0;
         spec.speed_max = 0.0;
         spec.gravity = [0.0, 0.0];
-        // Emitter bergerak linear x = 100 * t.
-        let hasil = sampel_partikel_jejak(&spec, |bt| [100.0 * bt as f32, 50.0], 1.0);
-        assert_eq!(hasil.len(), 3);
-        assert!((hasil[0].pos[0] - 0.0).abs() < 1e-4, "partikel t=0 harus tetap di x=0");
-        assert!((hasil[1].pos[0] - 50.0).abs() < 1e-4, "partikel t=0.5 harus di x=50");
-        assert!((hasil[2].pos[0] - 100.0).abs() < 1e-4, "partikel t=1.0 harus di x=100");
+        let particles = sample_particles_with_trail(&spec, |bt| [100.0 * bt as f32, 50.0], 1.0);
+        assert_eq!(particles.len(), 3);
+        assert!((particles[0].pos[0] - 0.0).abs() < 1e-4);
+        assert!((particles[1].pos[0] - 50.0).abs() < 1e-4);
+        assert!((particles[2].pos[0] - 100.0).abs() < 1e-4);
     }
 }

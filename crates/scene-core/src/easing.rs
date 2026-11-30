@@ -1,14 +1,15 @@
-//! Kurva interpolasi (easing) — bagian terpenting untuk "rasa gerak".
+//! Pure, deterministic easing curves.
 //!
-//! Semua fungsi murni: masukan `p` normalisasi 0.0-1.0, keluaran 0.0-1.0.
-//! `Spring` memakai solusi bentuk-tertutup pegas teredam sehingga hasilnya
-//! tetap deterministik lintas mesin (tanpa integrasi numerik per-frame).
+//! Each curve maps normalized progress `p` in `0.0..=1.0` to an output factor
+//! (underdamped springs may overshoot `1.0`). [`Easing::Spring`] uses a
+//! closed-form damped harmonic oscillator solution to guarantee cross-platform
+//! determinism without per-frame numerical integration.
 
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// Skema JSON eksplisit untuk [`Easing`] agar mencerminkan dua bentuk yang
-/// diterima deserializer kustom (preset string atau objek berparameter).
+/// Explicit JSON Schema representation matching [`Easing`]'s custom deserializer
+/// (either a preset string or a parameterized object).
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 #[serde(rename_all = "snake_case")]
@@ -57,29 +58,30 @@ impl JsonSchema for Easing {
     }
 }
 
-/// Kurva easing yang didukung skema JSON.
+/// Interpolation curve supported by the scene JSON schema.
 ///
-/// JSON menerima dua bentuk:
-/// - String preset: "linear", "step", "ease_in", "ease_out", "ease_in_out",
-///   "spring" (preset stiffness 100 / damping 12), "cubic_bezier" (preset 0.42,0,0.58,1).
-/// - Objek berparameter: {"spring": {"stiffness": 100, "damping": 12}} atau
-///   {"cubic_bezier": {"x1": .., "y1": .., "x2": .., "y2": ..}}.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+/// Deserializes from either:
+/// - A preset string: `"linear"`, `"step"`, `"ease_in"`, `"ease_out"`, `"ease_in_out"`,
+///   `"spring"` (`stiffness: 100`, `damping: 12`), or `"cubic_bezier"` (`0.42, 0, 0.58, 1`).
+/// - A parameterized object: `{"spring": {"stiffness": 100, "damping": 12}}` or
+///   `{"cubic_bezier": {"x1": .., "y1": .., "x2": .., "y2": ..}}`.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Easing {
-    /// Tanpa akselerasi — jarang terlihat bagus, bagus untuk debugging.
+    /// Constant velocity interpolation.
     Linear,
-    /// Langsung lompat ke nilai akhir pada akhir segmen.
+    /// Holds the start value and jumps to the end value at `p >= 1.0`.
     Step,
-    /// Preset ease-in (percepatan): kurva kubik bezier (0.42, 0, 1, 1).
+    /// Accelerating cubic Bezier preset `(0.42, 0, 1, 1)`.
     EaseIn,
-    /// Preset ease-out (deselerasi): kurva kubik bezier (0, 0, 0.58, 1).
+    /// Decelerating cubic Bezier preset `(0, 0, 0.58, 1)`.
+    #[default]
     EaseOut,
-    /// Preset ease-in-out: kurva kubik bezier (0.42, 0, 0.58, 1).
+    /// Symmetric ease-in-out cubic Bezier preset `(0.42, 0, 0.58, 1)`.
     EaseInOut,
-    /// Kurva kubik bezier khusus dengan titik kontrol (x1,y1,x2,y2).
+    /// Custom cubic Bezier curve with control points `(x1, y1, x2, y2)`.
     CubicBezier { x1: f64, y1: f64, x2: f64, y2: f64 },
-    /// Pegas teredam seperti solusi `spring` React: bergetar sedikit lalu menetap.
+    /// Analytical damped spring oscillator with configurable stiffness and damping.
     Spring { stiffness: f64, damping: f64 },
 }
 
@@ -88,19 +90,27 @@ impl<'de> serde::Deserialize<'de> for Easing {
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
         enum Input {
-            Nama(String),
-            Pegas { spring: Parameter },
-            Bezier { cubic_bezier: Titik },
+            Name(String),
+            Spring { spring: SpringParams },
+            Bezier { cubic_bezier: BezierPoints },
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Parameter { stiffness: f64, damping: f64 }
+        struct SpringParams {
+            stiffness: f64,
+            damping: f64,
+        }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Titik { x1: f64, y1: f64, x2: f64, y2: f64 }
+        struct BezierPoints {
+            x1: f64,
+            y1: f64,
+            x2: f64,
+            y2: f64,
+        }
 
         match Input::deserialize(d)? {
-            Input::Nama(nama) => match nama.as_str() {
+            Input::Name(name) => match name.as_str() {
                 "linear" => Ok(Easing::Linear),
                 "step" => Ok(Easing::Step),
                 "ease_in" => Ok(Easing::EaseIn),
@@ -110,14 +120,14 @@ impl<'de> serde::Deserialize<'de> for Easing {
                 "cubic_bezier" => {
                     Ok(Easing::CubicBezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 })
                 }
-                lain => Err(serde::de::Error::custom(format!(
-                    "easing '{lain}' tidak dikenal; pakai preset linear, step, ease_in, \
-                     ease_out, ease_in_out, spring, cubic_bezier, atau objek \
-                     {{\"spring\":{{\"stiffness\":..,\"damping\":..}}}} atau \
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown easing '{other}'; use one of linear, step, ease_in, ease_out, \
+                     ease_in_out, spring, cubic_bezier, or an object \
+                     {{\"spring\":{{\"stiffness\":..,\"damping\":..}}}} or \
                      {{\"cubic_bezier\":{{\"x1\":..,\"y1\":..,\"x2\":..,\"y2\":..}}}}"
                 ))),
             },
-            Input::Pegas { spring } => Ok(Easing::Spring {
+            Input::Spring { spring } => Ok(Easing::Spring {
                 stiffness: spring.stiffness,
                 damping: spring.damping,
             }),
@@ -131,15 +141,10 @@ impl<'de> serde::Deserialize<'de> for Easing {
     }
 }
 
-impl Default for Easing {
-    fn default() -> Self {
-        Easing::EaseOut
-    }
-}
-
 impl Easing {
-    /// Evaluasi kurva pada `p` (0.0-1.0), hasil dikembalikan apa adanya
-    /// (spring boleh melebihi 1.0 — itu memang efek overshoot-nya).
+    /// Evaluates the easing curve at normalized progress `p` in `0.0..=1.0`.
+    ///
+    /// Underdamped springs may return values greater than `1.0`.
     pub fn eval(&self, p: f64) -> f64 {
         let p = p.clamp(0.0, 1.0);
         match *self {
@@ -160,13 +165,13 @@ impl Easing {
     }
 }
 
-/// Solusi bentuk-tertutup pegas teredam yang distandardisasi ke 0-1.
+/// Closed-form damped spring normalized to `[0, 1]` over a continuous settling horizon.
 ///
-/// Mirip `react-spring`: posisi mulai 0 menuju 1, kecepatan awal 0.
-/// `stiffness` (mis. 100) mengatur cepat-lambat, `damping` (mis. 14)
-/// mengatur bergetar; di bawah ambang kritis (`zeta < 1`) ada overshoot,
-/// pada `zeta == 1` kritis tanpa overshoot, dan pada `zeta > 1` overdamped
-/// (transisi eksponensial halus yang bergantung pada `damping`).
+/// Starts at `0` with zero initial velocity and settles toward `1`:
+/// - `zeta < 1` (underdamped): oscillates with overshoot.
+/// - `zeta == 1` (critically damped): fastest convergence without overshoot.
+/// - `zeta > 1` (overdamped): monotonic exponential convergence using a
+///   rationalized root form to avoid catastrophic cancellation at high damping.
 pub fn spring(stiffness: f64, damping: f64, p: f64) -> f64 {
     let p = p.clamp(0.0, 1.0);
     if p <= 0.0 {
@@ -180,21 +185,15 @@ pub fn spring(stiffness: f64, damping: f64, p: f64) -> f64 {
     let w0 = stiffness.sqrt();
     let zeta = damping / (2.0 * w0);
 
-    // Pilih horizon waktu menetap T secara kontinu di sekitar zeta = 1 agar
-    // kurva selesai alami di p = 1.0 tanpa lompatan besar.
     let eval_at = |t: f64| -> f64 {
         const EPS: f64 = 1e-6;
         if zeta < 1.0 - EPS {
-            // Kurang teredam (underdamped): osilasi menurun.
             let wd = w0 * (1.0 - zeta * zeta).sqrt();
             let env = (-zeta * w0 * t).exp();
             1.0 - env * ((wd * t).cos() + (zeta * w0 / wd) * (wd * t).sin())
         } else if zeta <= 1.0 + EPS {
-            // Kritis teredam (critically damped): tercepat tanpa osilasi.
             1.0 - (-w0 * t).exp() * (1.0 + w0 * t)
         } else {
-            // Lebih teredam (overdamped): dua akar negatif riil r1 (lambat) & r2 (cepat).
-            // Bentuk terasionalisasi menghindari catastrophic cancellation pada zeta besar.
             let s = (zeta * zeta - 1.0).sqrt();
             let r1 = -w0 / (zeta + s);
             let r2 = -w0 * (zeta + s);
@@ -204,25 +203,24 @@ pub fn spring(stiffness: f64, damping: f64, p: f64) -> f64 {
         }
     };
 
+    // Settling horizon is continuous across zeta = 1 and asymptotically tracks
+    // 6 / |r1| = 12 * zeta / w0 for large overdamped zeta.
     let horizon = if zeta < 1.0 - 1e-6 {
         6.0 / (zeta.max(0.25) * w0)
     } else if zeta <= 1.0 + 1e-6 {
         6.0 / w0
     } else {
-        // 6*(2*zeta - 1)/w0: halus tanpa kuspa akar di zeta=1, dan secara
-        // asimtotik mendekati 6/|r1| = 12*zeta/w0 untuk zeta besar.
         6.0 * (2.0 * zeta - 1.0) / w0
     };
 
     let raw = eval_at(p * horizon);
-    let akhir = eval_at(horizon);
-    // Koreksi sisa kecil di ujung segmen (p^4) agar kontinu mulus tepat ke 1.0
-    // tanpa mengubah bentuk awal maupun menimbulkan overshoot pada zeta >= 1.
-    raw + p.powi(4) * (1.0 - akhir)
+    let end_val = eval_at(horizon);
+    // Smooth residual correction (p^4) ensures continuity at p = 1.0 without
+    // altering the initial curve or introducing overshoot for zeta >= 1.
+    raw + p.powi(4) * (1.0 - end_val)
 }
 
-/// Kubik bezier umum (persis seperti CSS `cubic-bezier()`).
-/// Menyelesaikan parameter `u` dari `x` dengan pencarian biner (cukup untuk easing).
+/// Evaluates a CSS-style cubic Bezier curve via binary search on parameter `u`.
 pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -254,14 +252,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linear_sederhana() {
+    fn linear_identity() {
         assert!((Easing::Linear.eval(0.0) - 0.0).abs() < 1e-9);
         assert!((Easing::Linear.eval(0.5) - 0.5).abs() < 1e-9);
         assert!((Easing::Linear.eval(1.0) - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn ujung_bezier_selalu_nol_satu() {
+    fn bezier_endpoints_are_exact() {
         for e in [
             Easing::EaseIn,
             Easing::EaseOut,
@@ -274,87 +272,73 @@ mod tests {
     }
 
     #[test]
-    fn spring_menghasilkan_overshoot_lalu_menetap() {
+    fn underdamped_spring_overshoots_and_settles() {
         let s = Easing::Spring { stiffness: 100.0, damping: 10.0 };
         assert!(s.eval(0.0).abs() < 1e-9);
-        // Pegas kurang teredam harus overshoot di atas 1 di sekitar puncaknya.
-        let mut melebihi_satu = false;
-        for i in 1..100 {
-            if s.eval(i as f64 / 100.0) > 1.0 {
-                melebihi_satu = true;
-                break;
-            }
-        }
-        assert!(melebihi_satu, "spring kurang teredam seharusnya overshoot");
-        // Pegas fisik tidak mendarat tepat di 1.0 di akhir segmen (masih
-        // bergetar kecil) - cukup mendekati. Sampler keyframe menjepit
-        // kembali ke nilai keyframe tepat pada batas segmen.
-        let akhir = s.eval(1.0);
+        let overshoots = (1..100).any(|i| s.eval(i as f64 / 100.0) > 1.0);
+        assert!(overshoots, "underdamped spring should overshoot 1.0");
+        let end_val = s.eval(1.0);
         assert!(
-            (akhir - 1.0).abs() < 0.2,
-            "spring seharusnya mendekati 1 di akhir segmen, dapat {akhir}"
+            (end_val - 1.0).abs() < 0.2,
+            "spring should settle near 1.0, got {end_val}"
         );
     }
 
     #[test]
-    fn spring_kritis_tanpa_overshoot() {
+    fn heavily_damped_spring_does_not_overshoot() {
         let s = Easing::Spring { stiffness: 100.0, damping: 1000.0 };
-        let mut maks: f64 = 0.0;
-        for i in 0..=100 {
-            maks = maks.max(s.eval(i as f64 / 100.0));
-        }
-        assert!(maks <= 1.0 + 1e-9);
+        let max_val = (0..=100)
+            .map(|i| s.eval(i as f64 / 100.0))
+            .fold(0.0f64, f64::max);
+        assert!(max_val <= 1.0 + 1e-9);
     }
 
     #[test]
-    fn spring_overdamped_dipengaruhi_damping_dan_tanpa_overshoot() {
-        // stiffness = 100 → ambang kritis damping = 2*sqrt(100) = 20.
-        let kritis = Easing::Spring { stiffness: 100.0, damping: 20.0 };
-        let sedang = Easing::Spring { stiffness: 100.0, damping: 40.0 };
-        let berat = Easing::Spring { stiffness: 100.0, damping: 200.0 };
-        for s in [kritis, sedang, berat] {
+    fn overdamped_spring_depends_on_damping_and_is_monotonic() {
+        // For stiffness = 100, critical damping is 2 * sqrt(100) = 20.
+        let critical = Easing::Spring { stiffness: 100.0, damping: 20.0 };
+        let medium = Easing::Spring { stiffness: 100.0, damping: 40.0 };
+        let heavy = Easing::Spring { stiffness: 100.0, damping: 200.0 };
+        for s in [critical, medium, heavy] {
             assert!(s.eval(0.0).abs() < 1e-12);
             assert!((s.eval(1.0) - 1.0).abs() < 1e-12);
             let mut prev = 0.0;
             for i in 0..=100 {
                 let v = s.eval(i as f64 / 100.0);
-                assert!(v <= 1.0 + 1e-9, "overdamped tidak boleh overshoot: {v}");
-                assert!(v >= prev - 1e-9, "overdamped harus monoton naik: {v} < {prev}");
+                assert!(v <= 1.0 + 1e-9, "overdamped spring must not overshoot: {v}");
+                assert!(v >= prev - 1e-9, "overdamped spring must be monotonic: {v} < {prev}");
                 prev = v;
             }
         }
-        // Damping berbeda pada rezim overdamped harus menghasilkan kurva berbeda
-        // (bukan mengabaikan damping seperti bug lama).
-        let v_kritis = kritis.eval(0.3);
-        let v_sedang = sedang.eval(0.3);
-        let v_berat = berat.eval(0.3);
+        let v_critical = critical.eval(0.3);
+        let v_medium = medium.eval(0.3);
+        let v_heavy = heavy.eval(0.3);
         assert!(
-            (v_sedang - v_kritis).abs() > 0.05,
-            "overdamped seharusnya berbeda dari kritis: kritis={v_kritis}, sedang={v_sedang}"
+            (v_medium - v_critical).abs() > 0.05,
+            "overdamped curve should differ from critical: critical={v_critical}, medium={v_medium}"
         );
         assert!(
-            (v_berat - v_sedang).abs() > 0.005,
-            "damping lebih berat seharusnya berbeda: sedang={v_sedang}, berat={v_berat}"
+            (v_heavy - v_medium).abs() > 0.005,
+            "heavier damping should differ: medium={v_medium}, heavy={v_heavy}"
         );
     }
 
     #[test]
-    fn spring_kontinu_di_ambang_kritis_dan_mulus_di_ujung() {
-        let kiri = Easing::Spring { stiffness: 100.0, damping: 19.99 };
-        let tengah = Easing::Spring { stiffness: 100.0, damping: 20.0 };
-        let kanan = Easing::Spring { stiffness: 100.0, damping: 20.01 };
+    fn spring_is_continuous_at_critical_threshold_and_endpoint() {
+        let left = Easing::Spring { stiffness: 100.0, damping: 19.99 };
+        let mid = Easing::Spring { stiffness: 100.0, damping: 20.0 };
+        let right = Easing::Spring { stiffness: 100.0, damping: 20.01 };
         for i in 0..=100 {
             let p = i as f64 / 100.0;
             assert!(
-                (kiri.eval(p) - tengah.eval(p)).abs() < 1e-2,
-                "diskontinuitas kiri di p={p}"
+                (left.eval(p) - mid.eval(p)).abs() < 1e-2,
+                "left discontinuity at p={p}"
             );
             assert!(
-                (kanan.eval(p) - tengah.eval(p)).abs() < 1e-2,
-                "diskontinuitas kanan di p={p}"
+                (right.eval(p) - mid.eval(p)).abs() < 1e-2,
+                "right discontinuity at p={p}"
             );
         }
-        // Ujung segmen kontinu ke 1.0 (tanpa lompatan diskontinu di p -> 1.0).
         for s in [
             Easing::Spring { stiffness: 100.0, damping: 12.0 },
             Easing::Spring { stiffness: 100.0, damping: 0.0 },
@@ -364,14 +348,14 @@ mod tests {
             assert!((s.eval(1.0) - 1.0).abs() < 1e-12);
             assert!(
                 (s.eval(0.9999) - 1.0).abs() < 0.01,
-                "spring {s:?} tidak kontinu di ujung: p=0.9999 -> {}",
+                "spring {s:?} discontinuous at endpoint: p=0.9999 -> {}",
                 s.eval(0.9999)
             );
         }
     }
 
     #[test]
-    fn easing_dari_json_string_dan_objek() {
+    fn deserializes_easing_from_preset_and_object() {
         use serde_json::from_str;
         let preset: Easing = from_str("\"spring\"").unwrap();
         assert_eq!(preset, Easing::Spring { stiffness: 100.0, damping: 12.0 });
@@ -386,6 +370,6 @@ mod tests {
             bezier,
             Easing::CubicBezier { x1: 0.2, y1: 0.9, x2: 0.1, y2: 1.0 }
         );
-        assert!(from_str::<Easing>("\"memantul\"").is_err());
+        assert!(from_str::<Easing>("\"bounce\"").is_err());
     }
 }
