@@ -1,0 +1,11 @@
+{
+    "width": 640, "height": 360, "fps": 30, "duration": 0.5,
+    "background": "#eeeeee",
+    "layers": [
+        { "id": "polos", "shape": { "type": "rect", "width": 220, "height": 180, "fill": "#202020" },
+          "position": [{ "t": 0, "v": [150, 180] }] },
+        { "id": "berbayangan", "shape": { "type": "rect", "width": 220, "height": 180, "fill": "#202020" },
+          "position": [{ "t": 0, "v": [460, 180] }],
+          "effects": [{ "type": "drop_shadow", "radius": 8, "offset": [16, 0], "color": "#000000b0" }] }
+    ]
+}

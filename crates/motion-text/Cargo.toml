@@ -1,0 +1,11 @@
+[package]
+name = "motion-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scene-core = { workspace = true }
+parley = { workspace = true }
+swash = { workspace = true }
+peniko = { workspace = true }

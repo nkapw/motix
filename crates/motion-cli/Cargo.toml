@@ -1,0 +1,20 @@
+[package]
+name = "motion-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motion"
+path = "src/main.rs"
+
+[dependencies]
+scene-core = { workspace = true }
+scene-json = { workspace = true }
+motion-text = { workspace = true }
+motion-render = { workspace = true }
+motion-encode = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+pollster = { workspace = true }
+png = { workspace = true }

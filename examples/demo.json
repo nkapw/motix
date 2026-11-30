@@ -1,0 +1,65 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 4.0,
+  "background": "#0b1220",
+  "layers": [
+    {
+      "id": "panel",
+      "shape": { "type": "rect", "width": 720, "height": 480, "radius": 24, "fill": "#16233a" },
+      "position": [
+        { "t": 0.2, "v": [-760, 360] },
+        { "t": 1.2, "v": [640, 360], "easing": "ease_in_out" }
+      ],
+      "opacity": [
+        { "t": 0.2, "v": 0.0 },
+        { "t": 0.8, "v": 1.0, "easing": "cubic_bezier" }
+      ]
+    },
+    {
+      "id": "roda",
+      "shape": { "type": "circle", "radius": 90, "fill": "#e8f0f8" },
+      "position": [
+        { "t": 1.2, "v": [320, 900] },
+        { "t": 2.8, "v": [320, 200], "easing": { "cubic_bezier": { "x1": 0.3, "y1": 1.5, "x2": 0.55, "y2": 1 } } }
+      ],
+      "scale": [
+        { "t": 0.9, "v": 0.15 },
+        { "t": 1.6, "v": 1.0, "easing": { "spring": { "stiffness": 140, "damping": 8 } } }
+      ],
+      "opacity": 1
+    },
+    {
+      "id": "kartu",
+      "shape": { "type": "rect", "width": 420, "height": 120, "radius": 12, "fill": "#2d7ab3" },
+      "position": [
+        { "t": 0.6, "v": [640, -80] },
+        { "t": 1.4, "v": [640, 360], "easing": "ease_out" },
+        { "t": 3.0, "v": [640, 360] },
+        { "t": 3.8, "v": [1520, 360], "easing": "ease_in" }
+      ],
+      "rotation": [
+        { "t": 3.0, "v": 0 },
+        { "t": 3.8, "v": 25, "easing": "ease_in" }
+      ],
+      "scale": [
+        { "t": 0.6, "v": 0.6 },
+        { "t": 1.4, "v": 1.0, "easing": "spring" }
+      ]
+    },
+    {
+      "id": "kunci",
+      "shape": { "type": "rect", "width": 60, "height": 16, "radius": 8, "fill": "#f2c14e" },
+      "position": [
+        { "t": 2.5, "v": [960, 250] },
+        { "t": 4.0, "v": [960, 290], "easing": "linear" }
+      ],
+      "rotation": 90,
+      "opacity": [
+        { "t": 2.4, "v": 0.0 },
+        { "t": 2.5, "v": 1.0, "easing": "step" }
+      ]
+    }
+  ]
+}

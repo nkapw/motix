@@ -1,0 +1,78 @@
+{
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "duration": 4.0,
+    "background": "#0b0f1c",
+    "layers": [
+        {
+            "id": "percik",
+            "shape": {
+                "type": "particle",
+                "rate": 70,
+                "life": 3.5,
+                "speed_min": 30,
+                "speed_max": 110,
+                "angle": -90,
+                "spread": 55,
+                "size_start": 4.5,
+                "size_end": 1.5,
+                "gravity": [0, -30],
+                "color_start": "#ffd166",
+                "color_end": "#ff5d5d",
+                "softness": 0.6,
+                "seed": 11
+            },
+            "position": [{ "t": 0, "v": [640, 800] }],
+            "effects": [{ "type": "blur", "radius": 2 }]
+        },
+        {
+            "id": "bola",
+            "shape": { "type": "circle", "radius": 110, "fill": "#2d7ab3" },
+            "position": [
+                { "t": 0.0, "v": [-160, 520] },
+                { "t": 4.0, "v": [1440, 520], "easing": "ease_in_out" }
+            ],
+            "opacity": [{ "t": 0, "v": 0 }, { "t": 0.6, "v": 0.85 }],
+            "effects": [{ "type": "blur", "radius": 26 }]
+        },
+        {
+            "id": "judul",
+            "shape": {
+                "type": "text",
+                "content": "EFEK NATIVE",
+                "font": "assets/DejaVuSans-Bold.ttf",
+                "size": 74,
+                "fill": "#f5f7ff",
+                "align": "center"
+            },
+            "position": [{ "t": 0, "v": [640, 316] }],
+            "opacity": [{ "t": 0.1, "v": 0 }, { "t": 0.7, "v": 1 }],
+            "effects": [
+                { "type": "drop_shadow", "radius": 10, "offset": [10, 16], "color": "#000000d0" },
+                { "type": "glow", "radius": 16, "intensity": 1.1, "color": "#ffd166" }
+            ]
+        },
+        {
+            "id": "garis",
+            "shape": { "type": "rect", "width": 260, "height": 6, "radius": 3, "fill": "#ff5d5d" },
+            "position": [{ "t": 0, "v": [640, 352] }],
+            "scale": [{ "t": 0.3, "v": 0 }, { "t": 1.1, "v": 1, "easing": "ease_out" }],
+            "effects": [{ "type": "glow", "radius": 12, "intensity": 1.6, "color": "#ff5d5d" }]
+        },
+        {
+            "id": "sub",
+            "shape": {
+                "type": "text",
+                "content": "blur - glow - bayangan - partikel deterministik",
+                "font": "assets/DejaVuSans.ttf",
+                "size": 26,
+                "fill": "#9fb3c8",
+                "align": "center"
+            },
+            "position": [{ "t": 0, "v": [640, 420] }],
+            "opacity": [{ "t": 0.6, "v": 0 }, { "t": 1.4, "v": 0.9 }],
+            "effects": [{ "type": "blur", "radius": 3 }]
+        }
+    ]
+}

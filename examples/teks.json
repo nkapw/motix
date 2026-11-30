@@ -1,0 +1,55 @@
+{
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "duration": 4.0,
+    "background": "#0e1420",
+    "layers": [
+        {
+            "id": "garis",
+            "shape": { "type": "rect", "width": 620, "height": 6, "radius": 3, "fill": "#e8b450" },
+            "position": [ { "t": 0, "v": [640, 372] } ],
+            "scale": [ { "t": 0.3, "v": 0 }, { "t": 1.1, "v": 1, "easing": "spring" } ]
+        },
+        {
+            "id": "judul",
+            "shape": {
+                "type": "text",
+                "content": "Halo Dunia!",
+                "font": "assets/DejaVuSans-Bold.ttf",
+                "size": 96,
+                "fill": "#f5f7fa",
+                "align": "center"
+            },
+            "position": [ { "t": 0, "v": [640, 420] }, { "t": 1.0, "v": [640, 344], "easing": "ease_out" } ],
+            "opacity": [ { "t": 0, "v": 0 }, { "t": 0.7, "v": 1 } ]
+        },
+        {
+            "id": "subjudul",
+            "shape": {
+                "type": "text",
+                "content": "Renderer video native — teks + glyph atlas, tanpa browser",
+                "font": "assets/DejaVuSans.ttf",
+                "size": 34,
+                "fill": "#8fa3bf",
+                "align": "center",
+                "max_width": 900
+            },
+            "position": [ { "t": 0, "v": [640, 430] } ],
+            "opacity": [ { "t": 0.4, "v": 0 }, { "t": 1.4, "v": 1 } ]
+        },
+        {
+            "id": "kaki",
+            "shape": {
+                "type": "text",
+                "content": "fase 2 • shaping rustybuzz • rasterisasi pure-Rust • deterministik",
+                "font": "assets/DejaVuSans.ttf",
+                "size": 22,
+                "fill": "#55647a",
+                "align": "center"
+            },
+            "position": [ { "t": 0, "v": [640, 660] } ],
+            "opacity": [ { "t": 1.2, "v": 0 }, { "t": 2.2, "v": 1 } ]
+        }
+    ]
+}

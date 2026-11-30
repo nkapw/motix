@@ -1,0 +1,11 @@
+# Hasil build Rust
+/target/
+
+# Keluaran render & pratinjau lokal
+*.mp4
+*.png
+
+# File sistem macOS / editor
+.DS_Store
+*.swp
+*~

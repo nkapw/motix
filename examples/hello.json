@@ -1,0 +1,37 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 3.0,
+  "background": "#10141f",
+  "layers": [
+    {
+      "id": "logo",
+      "shape": { "type": "rect", "width": 260, "height": 90, "radius": 16, "fill": "#2d7ab3" },
+      "position": [
+        { "t": 0.0, "v": [-200, 360] },
+        { "t": 1.2, "v": [640, 360], "easing": "spring" }
+      ],
+      "opacity": [
+        { "t": 0.0, "v": 0 },
+        { "t": 0.6, "v": 1 }
+      ]
+    },
+    {
+      "id": "teks-aksen",
+      "shape": { "type": "circle", "radius": 46, "fill": "#e8f0f8" },
+      "position": [
+        { "t": 0.8, "v": [640, -80] },
+        { "t": 1.8, "v": [640, 200], "easing": "ease_out" }
+      ],
+      "scale": [
+        { "t": 0.8, "v": 0.2 },
+        { "t": 2.0, "v": 1.0, "easing": "ease_in_out" }
+      ],
+      "rotation": [
+        { "t": 0.0, "v": 0 },
+        { "t": 3.0, "v": 180, "easing": "linear" }
+      ]
+    }
+  ]
+}

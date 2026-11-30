@@ -1,0 +1,14 @@
+[package]
+name = "scene-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scene-core = { workspace = true }
+motion-text = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }

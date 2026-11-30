@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/scene-core",
+    "crates/scene-json",
+    "crates/motion-text",
+    "crates/motion-render",
+    "crates/motion-encode",
+    "crates/motion-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+schemars = "1"
+thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.18"
+# Diselaraskan dengan ekosistem Linebender (vello 0.12 memakai wgpu 30 + peniko 0.6).
+wgpu = "30.0.0"
+vello = "0.12"
+peniko = "0.6"
+winit = "0.30"
+pollster = "0.4"
+
+# Teks (pure Rust, tanpa lib C, nol unsafe): layout/shaping/BiDi/line-breaking via parley,
+# introspeksi font & rasterisasi glyph via swash.
+parley = { version = "0.13", default-features = false, features = ["std"] }
+swash = "0.2"
+
+# Krat inti dipakai ulang antar krat lewat versi workspace
+scene-core = { path = "crates/scene-core" }
+scene-json = { path = "crates/scene-json" }
+motion-text = { path = "crates/motion-text" }
+motion-render = { path = "crates/motion-render" }
+motion-encode = { path = "crates/motion-encode" }
