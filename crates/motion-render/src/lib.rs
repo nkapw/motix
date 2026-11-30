@@ -360,6 +360,108 @@ mod tests {
     }
 
     #[test]
+    fn group_hierarkis_start_end_dan_efek_ber_track() {
+        let scene = scene_json::parse_scene(
+            r##"{
+                "width": 640, "height": 360, "fps": 30, "duration": 2.0,
+                "layers": [
+                    {
+                        "id": "grup",
+                        "start": 0.5,
+                        "end": 1.5,
+                        "position": [100, 50],
+                        "opacity": 0.5,
+                        "effects": [
+                            { "type": "blur", "radius": [
+                                { "t": 0.5, "v": 12, "easing": "linear" },
+                                { "t": 1.0, "v": 0, "easing": "linear" }
+                            ] }
+                        ],
+                        "shape": {
+                            "type": "group",
+                            "children": [
+                                { "id": "anak", "position": [20, 10], "opacity": 0.5,
+                                  "shape": { "type": "circle", "radius": 10, "fill": "#ff0000" } }
+                            ]
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+        let mut eng = TextEngine::baru();
+        // Di luar jendela [0.5, 1.5) → kosong.
+        assert!(build_frame(&scene, 0.2, &mut eng).unwrap().items.is_empty());
+        assert!(build_frame(&scene, 1.6, &mut eng).unwrap().items.is_empty());
+
+        // Pada t=0.5: blur radius = 12 → FrameItem::Efek dengan Group.
+        let f_efek = build_frame(&scene, 0.5, &mut eng).unwrap();
+        assert_eq!(f_efek.items.len(), 1);
+        assert!(matches!(f_efek.items[0], FrameItem::Efek { .. }));
+
+        // Pada t=1.0: blur radius = 0 → otomatis jatuh ke jalur cepat FrameItem::Run
+        // dengan transform & opacity anak terkomposisi (0.5 * 0.5 = 0.25).
+        let f_run = build_frame(&scene, 1.0, &mut eng).unwrap();
+        let FrameItem::Run { layers } = &f_run.items[0] else {
+            panic!("saat radius blur 0 seharusnya memakai jalur cepat Run");
+        };
+        assert_eq!(layers.len(), 1);
+        assert!((layers[0].opacity - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gpu_image_png_dan_group_tergambar_oleh_vello() {
+        let Some(mut r) = coba_renderer(64, 64) else {
+            return;
+        };
+        // Buat PNG 4x4 hijau murni sementara.
+        let path = std::env::temp_dir()
+            .join(format!("motion-render-img-{}.png", std::process::id()));
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px: Vec<u8> = [0u8, 255, 0, 255].repeat(16);
+            w.write_image_data(&px).unwrap();
+        }
+        let json = format!(
+            r##"{{
+                "width": 64, "height": 64, "fps": 30, "duration": 1.0,
+                "background": "#000000",
+                "layers": [
+                    {{
+                        "id": "grup_img",
+                        "position": [32, 32],
+                        "shape": {{
+                            "type": "group",
+                            "children": [
+                                {{
+                                    "id": "gambar",
+                                    "shape": {{
+                                        "type": "image",
+                                        "src": "{}",
+                                        "width": 20,
+                                        "height": 20,
+                                        "radius": 4
+                                    }}
+                                }}
+                            ]
+                        }}
+                    }}
+                ]
+            }}"##,
+            path.to_string_lossy()
+        );
+        let scene = scene_json::parse_scene(&json).unwrap();
+        let f = r.render_frame(&scene, 0.0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tengah = piksel(&f, 64, 32, 32);
+        assert!(tengah[1] > 200 && tengah[0] < 20, "gambar hijau harus tampak di tengah: {tengah:?}");
+    }
+
+    #[test]
     fn gpu_ukuran_scene_tidak_cocok_ditolak() {
         let Some(mut r) = coba_renderer(64, 64) else {
             return;

@@ -3,7 +3,9 @@
 //! offscreen (`OffscreenRenderer`) maupun jendela pratinjau (`preview`).
 
 use crate::effects::EfekResources;
-use crate::frame::{build_frame, encode_layer_draw, warna_peniko, FrameItem, RenderError};
+use crate::frame::{
+    build_frame_with_cache, encode_layer_draw, warna_peniko, FrameItem, ImageCache, RenderError,
+};
 use motion_text::TextEngine;
 use scene_core::Scene;
 use std::num::NonZeroUsize;
@@ -23,6 +25,7 @@ pub struct SceneRenderer {
     blit_pipeline: Option<wgpu::RenderPipeline>,
     blit_bg: Option<wgpu::BindGroup>,
     teks: TextEngine,
+    images: ImageCache,
     /// Lazy-initialized: baru dialokasikan ketika frame pertama memiliki `effects`.
     efek: Option<EfekResources>,
 }
@@ -88,6 +91,7 @@ impl SceneRenderer {
             blit_pipeline,
             blit_bg,
             teks: TextEngine::baru(),
+            images: ImageCache::baru(),
             efek: None,
         })
     }
@@ -118,7 +122,7 @@ impl SceneRenderer {
             )));
         }
 
-        let built = build_frame(scene, t, &mut self.teks)?;
+        let built = build_frame_with_cache(scene, t, &mut self.teks, &mut self.images)?;
         let bg = built.background;
         let bg_peniko = warna_peniko(bg);
         let bg_wgpu = wgpu::Color {

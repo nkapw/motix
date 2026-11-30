@@ -11,14 +11,16 @@
 #![forbid(unsafe_code)]
 
 use parley::fontique::{
-    Collection, CollectionOptions, FontInfoOverride, FontStyle, FontWeight, FontWidth, SourceCache,
+    Collection, CollectionOptions, FontInfoOverride, FontStyle, FontWeight as FontiqueWeight,
+    FontWidth, SourceCache,
 };
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, Layout, LayoutContext, LineHeight,
-    PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, FontFamilyName,
+    FontWeight, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
 };
 use peniko::{Blob, FontData};
-use scene_core::TextAlign;
+use scene_core::{TextAlign, TextDirection};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use swash::scale::{Render, ScaleContext, Source};
@@ -49,6 +51,16 @@ pub struct TextSpec<'a> {
     pub align: TextAlign,
     /// Batas lebar baris (px); 0 = tanpa pembungkusan.
     pub max_width: f32,
+    /// Arah dasar penulisan (auto / ltr / rtl).
+    pub direction: TextDirection,
+    /// Jarak ekstra antar huruf dalam piksel (0 = bawaan).
+    pub letter_spacing: f32,
+    /// Pengali tinggi baris relatif terhadap metrik font (1.0 = bawaan).
+    pub line_height: f32,
+    /// Axis berat font variabel (`wght`, 100-900); opsional.
+    pub font_weight: Option<f32>,
+    /// Daftar path font cadangan berantai bila glyph tidak ada di font utama.
+    pub fallback_fonts: &'a [String],
 }
 
 /// Satu glyph terposisi dalam koordinat teks-lokal (origin = baseline baris 0).
@@ -223,7 +235,7 @@ impl TextEngine {
                 family_name: Some(&family),
                 width: Some(FontWidth::NORMAL),
                 style: Some(FontStyle::Normal),
-                weight: Some(FontWeight::NORMAL),
+                weight: Some(FontiqueWeight::NORMAL),
                 axes: None,
             }),
         );
@@ -241,22 +253,55 @@ impl TextEngine {
     }
 
     /// Layout penuh via Parley (HarfRust shaping, BiDi/RTL, Unicode line breaking,
-    /// alignment) → [`TextLayout`] dengan origin `(0, 0)` pada baseline baris 0.
+    /// alignment, letter-spacing, line-height, variable weight, fallback font) →
+    /// [`TextLayout`] dengan origin `(0, 0)` pada baseline baris 0.
     pub fn layout_teks(&mut self, spec: &TextSpec<'_>) -> Result<TextLayout, String> {
         let _face = self.font(spec.font)?;
-        let family = self
-            .fonts
-            .get(spec.font)
-            .expect("font baru didaftarkan")
-            .family
-            .clone();
+        let mut daftar_family = Vec::with_capacity(1 + spec.fallback_fonts.len());
+        daftar_family.push(
+            self.fonts
+                .get(spec.font)
+                .expect("font utama baru didaftarkan")
+                .family
+                .clone(),
+        );
+        for fb in spec.fallback_fonts {
+            let _ = self.font(fb)?;
+            daftar_family.push(
+                self.fonts
+                    .get(fb)
+                    .expect("fallback font baru didaftarkan")
+                    .family
+                    .clone(),
+            );
+        }
+
+        let family_names: Vec<FontFamilyName<'_>> = daftar_family
+            .iter()
+            .map(|n| FontFamilyName::named(n.as_str()))
+            .collect();
 
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, spec.content, 1.0, false);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::named(&family)));
+        builder.set_base_direction(match spec.direction {
+            TextDirection::Auto => BaseDirection::Auto,
+            TextDirection::Ltr => BaseDirection::Ltr,
+            TextDirection::Rtl => BaseDirection::Rtl,
+        });
+        builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(
+            &family_names,
+        ))));
         builder.push_default(StyleProperty::FontSize(spec.size));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::MetricsRelative(1.0)));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::MetricsRelative(
+            spec.line_height.max(0.01),
+        )));
+        if spec.letter_spacing != 0.0 {
+            builder.push_default(StyleProperty::LetterSpacing(spec.letter_spacing));
+        }
+        if let Some(w) = spec.font_weight {
+            builder.push_default(StyleProperty::FontWeight(FontWeight::new(w)));
+        }
 
         let mut layout: Layout<[u8; 4]> = builder.build(spec.content);
         let max_advance = (spec.max_width > 0.0).then_some(spec.max_width);
@@ -391,27 +436,34 @@ mod tests {
         assert!((m.line_height / m2.line_height - 2.0).abs() < 1e-4, "proporsional");
     }
 
+    fn spec<'a>(font: &'a str, content: &'a str, size: f32, align: TextAlign, max_width: f32) -> TextSpec<'a> {
+        TextSpec {
+            font,
+            content,
+            size,
+            align,
+            max_width,
+            direction: TextDirection::Auto,
+            letter_spacing: 0.0,
+            line_height: 1.0,
+            font_weight: None,
+            fallback_fonts: &[],
+        }
+    }
+
     #[test]
     fn layout_teks_utuh_dan_jangkar_di_baseline_baris_pertama() {
         let mut eng = TextEngine::baru();
         let font = font_contoh();
         let layout = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "Hai",
-                size: 64.0,
-                align: TextAlign::Left,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&font, "Hai", 64.0, TextAlign::Left, 0.0))
             .unwrap();
         assert_eq!(layout.line_count, 1);
         let glyphs: Vec<_> = layout.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
         assert_eq!(glyphs.len(), 3, "H-a-i = 3 glyph");
-        // Baseline baris pertama berada tepat di y = 0.
         for g in &glyphs {
             assert!(g.y.abs() < 1e-3, "baseline baris 0 harus y=0, dapat {}", g.y);
         }
-        // Bounds mencakup di atas baseline (min_y < 0) dan lebar positif.
         assert!(layout.bounds[1] < 0.0);
         assert!(layout.bounds[2] > layout.bounds[0]);
     }
@@ -421,13 +473,7 @@ mod tests {
         let mut eng = TextEngine::baru();
         let font = font_contoh();
         let layout = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "satu dua tiga empat",
-                size: 40.0,
-                align: TextAlign::Left,
-                max_width: 140.0,
-            })
+            .layout_teks(&spec(&font, "satu dua tiga empat", 40.0, TextAlign::Left, 140.0))
             .unwrap();
         assert!(
             layout.line_count >= 2,
@@ -441,31 +487,13 @@ mod tests {
         let mut eng = TextEngine::baru();
         let font = font_contoh();
         let kiri = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "Test",
-                size: 32.0,
-                align: TextAlign::Left,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Left, 0.0))
             .unwrap();
         let tengah = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "Test",
-                size: 32.0,
-                align: TextAlign::Center,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Center, 0.0))
             .unwrap();
         let kanan = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "Test",
-                size: 32.0,
-                align: TextAlign::Right,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&font, "Test", 32.0, TextAlign::Right, 0.0))
             .unwrap();
 
         let lebar = kiri.bounds[2] - kiri.bounds[0];
@@ -480,13 +508,7 @@ mod tests {
         let mut eng = TextEngine::baru();
         let font = font_contoh();
         let layout = eng
-            .layout_teks(&TextSpec {
-                font: &font,
-                content: "satu\ndua",
-                size: 32.0,
-                align: TextAlign::Left,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&font, "satu\ndua", 32.0, TextAlign::Left, 0.0))
             .unwrap();
         assert_eq!(layout.line_count, 2);
         let y_vals: Vec<f32> = layout
@@ -504,24 +526,11 @@ mod tests {
         let reg = font_contoh();
         let bold = font_bold();
         let l_reg = eng
-            .layout_teks(&TextSpec {
-                font: &reg,
-                content: "Halo",
-                size: 48.0,
-                align: TextAlign::Left,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&reg, "Halo", 48.0, TextAlign::Left, 0.0))
             .unwrap();
         let l_bold = eng
-            .layout_teks(&TextSpec {
-                font: &bold,
-                content: "Halo",
-                size: 48.0,
-                align: TextAlign::Left,
-                max_width: 0.0,
-            })
+            .layout_teks(&spec(&bold, "Halo", 48.0, TextAlign::Left, 0.0))
             .unwrap();
-        // DejaVuSans-Bold lebih lebar dari DejaVuSans Regular dan blob font berbeda.
         assert_ne!(
             l_reg.runs[0].font.data.as_ref().len(),
             l_bold.runs[0].font.data.as_ref().len()
@@ -530,17 +539,60 @@ mod tests {
     }
 
     #[test]
+    fn letter_spacing_line_height_rtl_dan_fallback_bekerja() {
+        let mut eng = TextEngine::baru();
+        let font = font_contoh();
+        let fb = vec![font_bold()];
+
+        let rapat = eng
+            .layout_teks(&spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0))
+            .unwrap();
+        let renggang = eng
+            .layout_teks(&TextSpec {
+                letter_spacing: 10.0,
+                fallback_fonts: &fb,
+                ..spec(&font, "ABCD", 40.0, TextAlign::Left, 0.0)
+            })
+            .unwrap();
+        assert!(
+            renggang.bounds[2] > rapat.bounds[2] + 20.0,
+            "letter_spacing harus memperlebar teks: {} vs {}",
+            renggang.bounds[2],
+            rapat.bounds[2]
+        );
+
+        let lh_1 = eng
+            .layout_teks(&spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0))
+            .unwrap();
+        let lh_2 = eng
+            .layout_teks(&TextSpec {
+                line_height: 2.0,
+                ..spec(&font, "a\nb", 32.0, TextAlign::Left, 0.0)
+            })
+            .unwrap();
+        assert!(
+            lh_2.bounds[3] > lh_1.bounds[3] + 20.0,
+            "line_height 2.0 harus menambah tinggi blok baris"
+        );
+
+        // RTL eksplisit + font_weight tetap menghasilkan layout valid.
+        let rtl = eng
+            .layout_teks(&TextSpec {
+                direction: TextDirection::Rtl,
+                font_weight: Some(700.0),
+                ..spec(&font, "مرحبا 123", 36.0, TextAlign::Right, 0.0)
+            })
+            .unwrap();
+        assert_eq!(rtl.line_count, 1);
+        assert!(!rtl.runs.is_empty());
+    }
+
+    #[test]
     fn layout_deterministik_antar_engine() {
         let buat = |eng: &mut TextEngine| {
             let font = font_contoh();
-            eng.layout_teks(&TextSpec {
-                font: &font,
-                content: "Halo Dunia! 123",
-                size: 48.0,
-                align: TextAlign::Center,
-                max_width: 400.0,
-            })
-            .unwrap()
+            eng.layout_teks(&spec(&font, "Halo Dunia! 123", 48.0, TextAlign::Center, 400.0))
+                .unwrap()
         };
         let mut e1 = TextEngine::baru();
         let mut e2 = TextEngine::baru();

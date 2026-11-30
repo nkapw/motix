@@ -92,35 +92,37 @@
 - [x] **Upgrade `png` ke `0.18`** (selaras dengan `vello 0.12`).
 - [x] **Verifikasi**: `cargo check --workspace --all-targets` 0 galat 0 peringatan (termasuk peringatan `block v0.1.6` hilang); **63/63** test lulus (**6/6 uji GPU Vello+Parley+Efek lolos di Apple Metal**); `hello`/`demo`/`teks`/`uji-shadow` bit-identik (`cmp`), `efek.json` `max_diff ≤ 1 LSB`.
 
-## ⬜ Fase 3+ — Belum mulai (urutan saran; pilih satu per sesi)
+## ✅ Tahap 4 — Fitur Fase 3+ Lengkap (selesai, 2026-11-30)
 
-### A2. Efek lanjutan (lanjutan dari 3-A)
-- [ ] Parameter efek ber-track (radius/intensity/offset animasi per waktu).
-- [ ] Partikel storage-buffer GPU dengan turbulensi/kolisi (butuh desain
-      determinisme: sim ulasi ulang dari 0 setiap frame atau checkpoint).
-- [ ] Motion blur, glow dua-warna (inner/outer), bevel.
-- **DoD**: scene contoh; determinisme byte-per-byte; test CPU; README.
+### E. Kontrak agen & MCP Server
+- [x] JSON Schema resmi (dari struct serde via `schemars`) + `motion schema`.
+- [x] MCP server over stdio JSON-RPC 2.0 (`motion mcp`): mengekspos tools `schema`, `validate`, `frame`, dan `render` + uji unit & integrasi stdio.
 
-### B. Teks lanjutan
-- [ ] Bidirectional/RTL eksplisit (`rustybuzz` direction + `buffer.set_direction`).
-- [ ] Letter-spacing & line-spacing eksplisit di schema.
-- [ ] Subpixel positioning (atlas per subpixel 1/4 atau shader offset).
-- [ ] Font variabel (axis wght) & fallback font berantai (glyph tidak ada → font kedua).
-- **DoD**: test shaping untuk tiap fitur; scene contoh; determinisme tetap.
+### Scene Graph (Vello-native)
+- [x] Jendela waktu `start`/`end` per lapisan (`Layer::aktif_pada`).
+- [x] `Shape::Group` hierarkis (pewarisan komposisi affine `position`/`rotation`/`scale` + `opacity`, mendukung efek pada grup maupun anak, batas kedalaman 16).
+- [x] `Shape::Image` PNG tercache (`ImageCache` + `vello::Scene::draw_image` + opsional `radius` clip sudut membulat).
 
 ### C. Audio
-- [ ] Track audio + mixing (decode via `symphonia`), sinkronisasi frame-exact.
-- [ ] Encode: mux audio AAC ke MP4 (ubah pipa ffmpeg jadi dua input).
-- **DoD**: MP4 ber-audio dengan AV-sync benar; test offset/sinkron.
+- [x] Schema `Scene.audio` (`AudioTrack`: `src`, `start`, `trim_start`, `duration`, `volume`, `fade_in`, `fade_out`).
+- [x] Dekoder WAV pure Rust (PCM 16-bit & Float 32-bit, resampling linear 48 kHz stereo) + fallback `ffmpeg` untuk format lain + mixer multi-track frame-exact (`motion-encode::audio`).
+- [x] Mux audio AAC 192 kbps ke MP4 pada `Mp4Writer` dengan pembersihan WAV sementara di `finish`/`Drop`.
 
-### D. Encoder hardware zero-copy
-- [ ] VideoToolbox (macOS) / NVENC / VAAPI — hilangkan readback CPU.
-- **DoD**: fallback otomatis ke pipa ffmpeg; bendera CLI `--encoder hw|sw`; tolok ukur kecepatan.
+### B. Teks lanjutan (Parley + Swash)
+- [x] `direction` (`auto` | `ltr` | `rtl`) eksplisit via `BaseDirection`.
+- [x] `letter_spacing` & `line_height` eksplisit di schema & Parley.
+- [x] `font_weight` (axis variabel `wght` 1–1000) & `fallback_fonts` berantai (`FontFamily::List`).
+- [x] *(Subpixel positioning diselesaikan oleh rasterisasi vektor GPU Vello).*
 
-### E. Kontrak agen
-- [x] JSON Schema resmi (dari struct serde via `schemars`) + `motion schema` untuk dikonsumsi agen (selesai di Tahap 2).
-- [ ] MCP server: validate/render/frame sebagai tools.
-- **DoD**: contoh tool-call MCP + uji integrasi.
+### A2 & D. Efek Ber-Track & Encoder Hardware
+- [x] Parameter `Effect` (`radius`, `intensity`, `offset`) mendukung `Track` animasi keyframe (otomatis jatuh ke jalur cepat `Run` bila seluruh efek bernilai 0 pada waktu `t`).
+- [x] Flag `--encoder auto|hw|sw` pada `motion render` & MCP `render` (`h264_videotoolbox` / `h264_nvenc` / `h264_vaapi` dengan fallback otomatis ke `libx264`).
+- [x] **Verifikasi**: `cargo check --workspace --all-targets` 0 galat 0 peringatan; **75/75** test lulus (termasuk **7/7 uji GPU di Metal**); `motion mcp` stdio JSON-RPC terverifikasi.
+
+## ⬜ Kandidat Lanjutan (Opsional / v2)
+- [ ] Import SVG (`vello_svg`) & Lottie (`velato`).
+- [ ] Partikel GPU dengan turbulensi/kolisi, motion blur, glow dua-warna, bevel.
+- [ ] Encoder hardware zero-copy (DMA/IOSurface tanpa readback CPU) bila profiling menunjukkan kebutuhan.
 
 ## Verifikasi standar (jalankan sebelum mencentang apa pun)
 

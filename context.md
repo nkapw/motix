@@ -28,8 +28,9 @@ lengkap: `sketsa-arsitektur-agentic-motion.pdf` (di induknya, folder
 | 3-A | **Efek compute + partikel** (blur/glow/drop_shadow per lapisan via compute shader; partikel closed-form deterministik; contoh `efek.json`) — test 51/51, `efek-demo.mp4` 120 frame, verifikasi piksel 5/5, regresi MD5 3/3 identik | ✅ selesai |
 | 3-A.1 | **Stabilisasi Tahap 1** — fix clear/LoadOp jalur efek, fix UV basi saat atlas repack (intra & antar lapisan), fix UB & urutan drop `FontFace`, fix glow (`g.a`) & zero-edge blur/shadow, fix `spring` overdamped & ujung kontinu, + uji regresi CPU & GPU, inisialisasi git + `.gitignore` | ✅ selesai |
 | 3-A.2 | **Refactor Fondasi & Kontrak Agen (Tahap 2)** — `motion-render` modular, `SceneRenderer` terpadu, preview safe `Arc<Window>` + `effects` + Retina/resize, optimasi efek (bobot Gaussian precomputed + region bbox + lazy-init), emitter partikel bergerak (`birth_t`), `Mp4Writer` asinkron + `stderr` + `Drop`, PNG terkompresi, `serde_path_to_error` + `schemars` + `motion schema` | ✅ selesai |
-| 3-B | **Integrasi Vello 0.12 + Parley 0.13 + Swash 0.2 + wgpu 30 (Tahap 3)** — `motion-text` dimigrasi ke `parley` + `swash` (`#![forbid(unsafe_code)]`, koleksi fontique terisolasi); `motion-render` dimigrasi ke `vello 0.12` (vektor tajam + glyph vektor GPU + partikel gradien radial) digabung compute shader `effects.wgsl` (penanganan straight→premultiplied alpha keluaran Vello); `wgpu` naik ke `30.0` & `png` ke `0.18` — test **63/63** (termasuk 6/6 GPU di Metal) | ✅ selesai |
-| 3+ | MCP server / Audio / Scene Graph (group/image/SVG/Lottie) / encoder HW / efek ber-track | ⬜ lihat `TODO.md` |
+| 3-B | **Integrasi Vello 0.12 + Parley 0.13 + Swash 0.2 + wgpu 30 (Tahap 3)** — `motion-text` (`#![forbid(unsafe_code)]`), `motion-render` via Vello + `effects.wgsl`, `wgpu 30` & `png 0.18` | ✅ selesai |
+| 3-C | **Fase 3+ Lengkap (MCP + Scene Graph + Audio + Teks/Efek Lanjutan + HW Encoder)** — `motion mcp` (stdio JSON-RPC 2.0: `schema`/`validate`/`frame`/`render`), `start`/`end` + `Shape::Group` hierarkis + `Shape::Image` PNG, `Scene.audio` multi-track mixer 48 kHz stereo (WAV pure Rust + fallback ffmpeg) + mux AAC, teks lanjutan (`direction` RTL/LTR, `letter_spacing`, `line_height`, `font_weight`, `fallback_fonts`), parameter `Effect` ber-track (`Track`), dan `--encoder auto|hw|sw` — test **75/75** (7/7 GPU di Metal) | ✅ selesai |
+| 4+ | Kandidat lanjutan: import SVG/Lottie (`vello_svg`/`velato`), partikel GPU turbulensi/kolisi, motion blur, zero-copy HW encoder | ⬜ opsional |
 
 ## 3. Peta kode (6 crate)
 
@@ -121,9 +122,9 @@ examples/  hello.json, demo.json (fase 1) — teks.json (fase 2) —
 export PATH="$HOME/.cargo/bin:$PATH"   # + env Vulkan dari bagian 5
 cd /home/z/my-project/download/motion-native-skeleton
 cargo check --workspace --all-targets   # wajib 0 galat 0 peringatan
-cargo test --workspace                  # wajib 63/63 (scene-core 21, scene-json 14,
-                                        #   motion-text 10, motion-render 13 [7 CPU + 6 GPU],
-                                        #   motion-encode 2, motion-cli 3)
+cargo test --workspace                  # wajib 75/75 (scene-core 22, scene-json 16,
+                                        #   motion-text 11, motion-render 15 [8 CPU + 7 GPU],
+                                        #   motion-encode 5, motion-cli 6)
 cargo run -q --bin motion -- validate examples/efek.json   # font ikut diverifikasi, tanpa GPU
 cargo run -q --bin motion -- schema > /dev/null            # verifikasi JSON Schema resmi
 cargo run -q --bin motion -- frame examples/efek.json 2.0 /tmp/f.png

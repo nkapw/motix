@@ -8,8 +8,12 @@
 use scene_core::easing::Easing;
 use scene_core::particle::PARTIKEL_MAKS;
 use scene_core::track::Track;
-use scene_core::{parse_color_hex, Effect, Layer, Scene, Shape, MAKS_LAPISAN_EFEK};
+use scene_core::{
+    parse_color_hex, AudioTrack, Effect, Layer, Scene, Shape, MAKS_KEDALAMAN_GROUP,
+    MAKS_LAPISAN_EFEK,
+};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -19,9 +23,9 @@ pub const DIMENSI_MAKS: u32 = 7680;
 pub const FPS_MAKS: u32 = 240;
 /// Batas aman durasi scene dalam detik (1 jam).
 pub const DURASI_MAKS: f64 = 3600.0;
-/// Batas aman jumlah lapisan per scene.
+/// Batas aman jumlah lapisan total per scene (termasuk anak `Group`).
 pub const LAPISAN_MAKS: usize = 1024;
-/// Batas aman ukuran font dalam piksel (agar muat di atlas 4096).
+/// Batas aman ukuran font dalam piksel.
 pub const UKURAN_FONT_MAKS: f32 = 2048.0;
 /// Batas aman panjang string teks per lapisan (byte).
 pub const TEKS_MAKS_BYTE: usize = 16_384;
@@ -47,9 +51,6 @@ pub fn json_schema() -> String {
 }
 
 /// Parse JSON string menjadi `Scene`.
-///
-/// Galat selalu satu baris dan menyertakan lokasi `baris:kolom` asli + path JSON
-/// (lewat `serde_path_to_error`) + saran perbaikan.
 pub fn parse_scene(json: &str) -> Result<Scene, SceneError> {
     let mut de = serde_json::Deserializer::from_str(json);
     let scene: Scene = serde_path_to_error::deserialize(&mut de).map_err(|e| {
@@ -63,8 +64,6 @@ pub fn parse_scene(json: &str) -> Result<Scene, SceneError> {
         ))
     })?;
 
-    // Periksa kunci asing pada enum internally-tagged (`Shape`, `Effect`) yang
-    // tidak dapat memakai `deny_unknown_fields` bawaan serde.
     let nilai: Value = serde_json::from_str(json)
         .map_err(|e| SceneError::baru(format!("JSON tidak sah: {e}")))?;
     validasi_kunci(&nilai)?;
@@ -73,27 +72,80 @@ pub fn parse_scene(json: &str) -> Result<Scene, SceneError> {
     Ok(scene)
 }
 
-/// Parse scene dari file: setelah parse, path font pada lapisan teks
-/// diresolusi terhadap direktori file scene, lalu tiap font diverifikasi
-/// bisa diparse — jadi `motion validate` menangkap font rusak/hilang
-/// sebelum GPU disentuh.
+fn resolusi_path(dasar: &Path, path: &mut String) {
+    if !Path::new(path.as_str()).is_absolute() {
+        *path = dasar.join(path.as_str()).to_string_lossy().into_owned();
+    }
+}
+
+fn resolusi_lapisan_rekursif(dasar: &Path, layers: &mut [Layer]) {
+    for lapisan in layers {
+        match &mut lapisan.shape {
+            Shape::Text { font, fallback_fonts, .. } => {
+                resolusi_path(dasar, font);
+                for fb in fallback_fonts {
+                    resolusi_path(dasar, fb);
+                }
+            }
+            Shape::Image { src, .. } => {
+                resolusi_path(dasar, src);
+            }
+            Shape::Group { children } => {
+                resolusi_lapisan_rekursif(dasar, children);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn verifikasi_aset_lapisan(layers: &[Layer]) -> Result<(), SceneError> {
+    for lapisan in layers {
+        match &lapisan.shape {
+            Shape::Text { font, fallback_fonts, .. } => {
+                motion_text::FontFace::dari_file(font)
+                    .map_err(|e| SceneError::baru(format!("lapisan '{}': {e}", lapisan.id)))?;
+                for fb in fallback_fonts {
+                    motion_text::FontFace::dari_file(fb).map_err(|e| {
+                        SceneError::baru(format!("lapisan '{}' fallback_fonts: {e}", lapisan.id))
+                    })?;
+                }
+            }
+            Shape::Image { src, .. } => {
+                if !Path::new(src).is_file() {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': file gambar '{}' tidak ditemukan",
+                        lapisan.id, src
+                    )));
+                }
+            }
+            Shape::Group { children } => {
+                verifikasi_aset_lapisan(children)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Parse scene dari file: meresolusi path relatif aset (font, fallback font,
+/// gambar, audio) terhadap direktori file scene, lalu memverifikasi seluruh
+/// aset sebelum GPU disentuh.
 pub fn parse_scene_file(path: &str) -> Result<Scene, SceneError> {
     let json = std::fs::read_to_string(path)
         .map_err(|e| SceneError::baru(format!("tidak bisa membaca '{path}': {e}")))?;
     let mut scene = parse_scene(&json)?;
     let dasar = Path::new(path).parent().unwrap_or(Path::new("."));
-    for lapisan in &mut scene.layers {
-        if let Shape::Text { font, .. } = &mut lapisan.shape {
-            if !Path::new(&font).is_absolute() {
-                *font = dasar.join(&font).to_string_lossy().into_owned();
-            }
-        }
+    resolusi_lapisan_rekursif(dasar, &mut scene.layers);
+    for klip in &mut scene.audio {
+        resolusi_path(dasar, &mut klip.src);
     }
-    for lapisan in &scene.layers {
-        if let Shape::Text { font, .. } = &lapisan.shape {
-            motion_text::FontFace::dari_file(font).map_err(|e| {
-                SceneError::baru(format!("lapisan '{}': {e}", lapisan.id))
-            })?;
+    verifikasi_aset_lapisan(&scene.layers)?;
+    for (idx, klip) in scene.audio.iter().enumerate() {
+        if !Path::new(&klip.src).is_file() {
+            return Err(SceneError::baru(format!(
+                "audio #{idx}: file audio '{}' tidak ditemukan",
+                klip.src
+            )));
         }
     }
     Ok(scene)
@@ -117,12 +169,23 @@ pub fn dari_value(nilai: &Value) -> Result<Scene, SceneError> {
     Ok(scene)
 }
 
-/// Enum internally-tagged (`Shape`, `Effect`) tidak mendukung `deny_unknown_fields`
-/// serde, jadi kunci asing diperiksa secara eksplisit dari `Value`.
-fn validasi_kunci(nilai: &Value) -> Result<(), SceneError> {
-    const KUNCI_SHAPE: [&str; 5] = ["type", "width", "height", "radius", "fill"];
-    const KUNCI_SHAPE_TEKS: [&str; 7] =
-        ["type", "content", "font", "size", "fill", "align", "max_width"];
+fn validasi_kunci_daftar_lapisan(layers: &[Value]) -> Result<(), SceneError> {
+    const KUNCI_SHAPE_RECT: [&str; 5] = ["type", "width", "height", "radius", "fill"];
+    const KUNCI_SHAPE_CIRCLE: [&str; 3] = ["type", "radius", "fill"];
+    const KUNCI_SHAPE_TEKS: [&str; 12] = [
+        "type",
+        "content",
+        "font",
+        "size",
+        "fill",
+        "align",
+        "max_width",
+        "direction",
+        "letter_spacing",
+        "line_height",
+        "font_weight",
+        "fallback_fonts",
+    ];
     const KUNCI_SHAPE_PARTIKEL: [&str; 14] = [
         "type",
         "rate",
@@ -139,24 +202,24 @@ fn validasi_kunci(nilai: &Value) -> Result<(), SceneError> {
         "softness",
         "seed",
     ];
+    const KUNCI_SHAPE_IMAGE: [&str; 5] = ["type", "src", "width", "height", "radius"];
+    const KUNCI_SHAPE_GROUP: [&str; 2] = ["type", "children"];
     const KUNCI_KEYFRAME: [&str; 3] = ["t", "v", "easing"];
     const KUNCI_EFEK_BLUR: [&str; 2] = ["type", "radius"];
     const KUNCI_EFEK_GLOW: [&str; 4] = ["type", "radius", "intensity", "color"];
     const KUNCI_EFEK_BAYANGAN: [&str; 4] = ["type", "radius", "offset", "color"];
 
-    for lapisan in nilai
-        .get("layers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for lapisan in layers {
         let id_lapisan = lapisan.get("id").and_then(Value::as_str).unwrap_or("?");
         if let Some(shape) = lapisan.get("shape") {
-            let kunci_sah: &[&str] = match shape.get("type").and_then(Value::as_str) {
-                Some("rect") => &KUNCI_SHAPE,
-                Some("circle") => &["type", "radius", "fill"],
+            let tipe = shape.get("type").and_then(Value::as_str);
+            let kunci_sah: &[&str] = match tipe {
+                Some("rect") => &KUNCI_SHAPE_RECT,
+                Some("circle") => &KUNCI_SHAPE_CIRCLE,
                 Some("text") => &KUNCI_SHAPE_TEKS,
                 Some("particle") => &KUNCI_SHAPE_PARTIKEL,
+                Some("image") => &KUNCI_SHAPE_IMAGE,
+                Some("group") => &KUNCI_SHAPE_GROUP,
                 _ => &[],
             };
             if !kunci_sah.is_empty() {
@@ -170,6 +233,11 @@ fn validasi_kunci(nilai: &Value) -> Result<(), SceneError> {
                             )));
                         }
                     }
+                }
+            }
+            if tipe == Some("group") {
+                if let Some(children) = shape.get("children").and_then(Value::as_array) {
+                    validasi_kunci_daftar_lapisan(children)?;
                 }
             }
         }
@@ -216,6 +284,15 @@ fn validasi_kunci(nilai: &Value) -> Result<(), SceneError> {
     Ok(())
 }
 
+/// Enum internally-tagged (`Shape`, `Effect`) tidak mendukung `deny_unknown_fields`
+/// serde, jadi kunci asing diperiksa secara eksplisit dari `Value`.
+fn validasi_kunci(nilai: &Value) -> Result<(), SceneError> {
+    if let Some(layers) = nilai.get("layers").and_then(Value::as_array) {
+        validasi_kunci_daftar_lapisan(layers)?;
+    }
+    Ok(())
+}
+
 fn lokasi_prefix(e: &serde_json::Error) -> String {
     if e.line() > 0 {
         format!("baris {} kolom {}: ", e.line(), e.column())
@@ -232,8 +309,6 @@ fn path_prefix(path: &str) -> String {
     }
 }
 
-/// Terjemahkan pesan serde yang berbahasa Inggris-teknis menjadi
-/// pesan ringkas Indonesia + saran. Agen hanya butuh kalimat pertama.
 fn rapihkan_pesan(e: &serde_json::Error) -> String {
     let mentah = e.to_string();
     let bersih = mentah
@@ -257,8 +332,12 @@ fn rapihkan_pesan(e: &serde_json::Error) -> String {
     }
 }
 
-/// Validasi yang tidak bisa dinyatakan oleh tipe: warna hex, rentang nilai,
-/// batas sumber daya, dan konsistensi durasi/track.
+struct KonteksValidasi<'a> {
+    id_pernah: HashSet<&'a str>,
+    total_lapisan: usize,
+    jumlah_lapisan_efek: usize,
+}
+
 fn validasi_semantik(scene: &Scene) -> Result<(), SceneError> {
     if scene.width == 0 || scene.height == 0 {
         return Err(SceneError::baru(
@@ -283,27 +362,99 @@ fn validasi_semantik(scene: &Scene) -> Result<(), SceneError> {
             scene.duration
         )));
     }
-    if scene.layers.len() > LAPISAN_MAKS {
-        return Err(SceneError::baru(format!(
-            "jumlah lapisan ({}) melebihi batas {LAPISAN_MAKS} per scene",
-            scene.layers.len()
-        )));
-    }
     parse_color_hex(&scene.background)
         .map_err(|alasan| SceneError::baru(format!("scene.background tidak sah: {alasan}")))?;
 
-    let mut id_pernah = std::collections::HashSet::new();
-    let mut jumlah_lapisan_efek = 0usize;
-    for lapisan in &scene.layers {
+    let mut ctx = KonteksValidasi {
+        id_pernah: HashSet::new(),
+        total_lapisan: 0,
+        jumlah_lapisan_efek: 0,
+    };
+    validasi_daftar_lapisan(&scene.layers, 0, &mut ctx)?;
+
+    if ctx.jumlah_lapisan_efek > MAKS_LAPISAN_EFEK {
+        return Err(SceneError::baru(format!(
+            "scene punya {} lapisan ber-efek, melebihi batas {MAKS_LAPISAN_EFEK}. Kurangi jumlah lapisan dengan field effects",
+            ctx.jumlah_lapisan_efek
+        )));
+    }
+
+    for (idx, klip) in scene.audio.iter().enumerate() {
+        validasi_audio(idx, klip)?;
+    }
+    Ok(())
+}
+
+fn validasi_audio(idx: usize, klip: &AudioTrack) -> Result<(), SceneError> {
+    if klip.src.trim().is_empty() {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: src tidak boleh kosong"
+        )));
+    }
+    if !klip.start.is_finite() || klip.start < 0.0 {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: start harus >= 0 detik, dapat {}",
+            klip.start
+        )));
+    }
+    if !klip.trim_start.is_finite() || klip.trim_start < 0.0 {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: trim_start harus >= 0 detik, dapat {}",
+            klip.trim_start
+        )));
+    }
+    if let Some(d) = klip.duration {
+        if !d.is_finite() || d <= 0.0 {
+            return Err(SceneError::baru(format!(
+                "audio #{idx}: duration harus > 0 detik, dapat {d}"
+            )));
+        }
+    }
+    if !klip.volume.is_finite() || !(0.0..=4.0).contains(&klip.volume) {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: volume harus 0.0..=4.0, dapat {}",
+            klip.volume
+        )));
+    }
+    if !klip.fade_in.is_finite() || klip.fade_in < 0.0 {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: fade_in harus >= 0 detik"
+        )));
+    }
+    if !klip.fade_out.is_finite() || klip.fade_out < 0.0 {
+        return Err(SceneError::baru(format!(
+            "audio #{idx}: fade_out harus >= 0 detik"
+        )));
+    }
+    Ok(())
+}
+
+fn validasi_daftar_lapisan<'a>(
+    layers: &'a [Layer],
+    kedalaman: usize,
+    ctx: &mut KonteksValidasi<'a>,
+) -> Result<(), SceneError> {
+    if kedalaman > MAKS_KEDALAMAN_GROUP {
+        return Err(SceneError::baru(format!(
+            "kedalaman nesting group melebihi batas {MAKS_KEDALAMAN_GROUP}"
+        )));
+    }
+    for lapisan in layers {
+        ctx.total_lapisan += 1;
+        if ctx.total_lapisan > LAPISAN_MAKS {
+            return Err(SceneError::baru(format!(
+                "jumlah lapisan melebihi batas {LAPISAN_MAKS} per scene"
+            )));
+        }
         validasi_lapisan(lapisan)?;
-        if !id_pernah.insert(&lapisan.id) {
+        if !ctx.id_pernah.insert(&lapisan.id) {
             return Err(SceneError::baru(format!(
                 "id lapisan '{}' duplikat. Gunakan id unik agar pesan galat bisa menunjuk lapisan yang tepat",
                 lapisan.id
             )));
         }
         if !lapisan.effects.is_empty() {
-            jumlah_lapisan_efek += 1;
+            ctx.jumlah_lapisan_efek += 1;
         }
         match &lapisan.shape {
             Shape::Rect { width, height, radius, fill } => {
@@ -330,7 +481,16 @@ fn validasi_semantik(scene: &Scene) -> Result<(), SceneError> {
                 }
                 validasi_warna(lapisan, "fill", fill)?;
             }
-            Shape::Text { content, size, fill, max_width, .. } => {
+            Shape::Text {
+                content,
+                size,
+                fill,
+                max_width,
+                letter_spacing,
+                line_height,
+                font_weight,
+                ..
+            } => {
                 if content.trim().is_empty() {
                     return Err(SceneError::baru(format!(
                         "lapisan '{}': content teks tidak boleh kosong. Isi teks yang ingin ditampilkan, mis. \"Halo Dunia\"",
@@ -356,6 +516,26 @@ fn validasi_semantik(scene: &Scene) -> Result<(), SceneError> {
                         lapisan.id
                     )));
                 }
+                if !letter_spacing.is_finite() {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': letter_spacing harus angka berhingga",
+                        lapisan.id
+                    )));
+                }
+                if !line_height.is_finite() || *line_height <= 0.0 || *line_height > 10.0 {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': line_height harus 0 < line_height <= 10.0, dapat {line_height}",
+                        lapisan.id
+                    )));
+                }
+                if let Some(w) = font_weight {
+                    if !w.is_finite() || !(1.0..=1000.0).contains(w) {
+                        return Err(SceneError::baru(format!(
+                            "lapisan '{}': font_weight harus 1..=1000, dapat {w}",
+                            lapisan.id
+                        )));
+                    }
+                }
                 validasi_warna(lapisan, "fill", fill)?;
             }
             Shape::Particle {
@@ -380,29 +560,80 @@ fn validasi_semantik(scene: &Scene) -> Result<(), SceneError> {
                 validasi_warna(lapisan, "color_start", color_start)?;
                 validasi_warna(lapisan, "color_end", color_end)?;
             }
+            Shape::Image { src, width, height, radius } => {
+                if src.trim().is_empty() {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': image src tidak boleh kosong",
+                        lapisan.id
+                    )));
+                }
+                if let Some(w) = width {
+                    if !w.is_finite() || *w <= 0.0 {
+                        return Err(SceneError::baru(format!(
+                            "lapisan '{}': image width harus > 0",
+                            lapisan.id
+                        )));
+                    }
+                }
+                if let Some(h) = height {
+                    if !h.is_finite() || *h <= 0.0 {
+                        return Err(SceneError::baru(format!(
+                            "lapisan '{}': image height harus > 0",
+                            lapisan.id
+                        )));
+                    }
+                }
+                if !radius.is_finite() || *radius < 0.0 {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': image radius harus >= 0",
+                        lapisan.id
+                    )));
+                }
+            }
+            Shape::Group { children } => {
+                validasi_daftar_lapisan(children, kedalaman + 1, ctx)?;
+            }
         }
         validasi_efek(lapisan)?;
-    }
-
-    if jumlah_lapisan_efek > MAKS_LAPISAN_EFEK {
-        return Err(SceneError::baru(format!(
-            "scene punya {jumlah_lapisan_efek} lapisan ber-efek, melebihi batas {MAKS_LAPISAN_EFEK}. Kurangi jumlah lapisan dengan field effects"
-        )));
     }
     Ok(())
 }
 
-/// Rentang sah radius efek (piksel). Kernel blur dibatasi 64 tap di shader,
-/// jadi radius di atas 40 hanya akan terpotong — lebih baik ditolak agar
-/// hasil render sesuai harapan agen.
+/// Rentang sah radius efek (piksel). Kernel blur dibatasi 64 tap di shader.
 const RADIUS_EFEK_MAKS: f32 = 40.0;
 
-fn validasi_radius_efek(lapisan: &Layer, radius: f32, nama: &str) -> Result<(), SceneError> {
-    if !radius.is_finite() || radius <= 0.0 || radius > RADIUS_EFEK_MAKS {
-        return Err(SceneError::baru(format!(
-            "lapisan '{}': efek {nama} radius harus 0 < radius <= {RADIUS_EFEK_MAKS} piksel, dapat {radius}",
-            lapisan.id
-        )));
+fn validasi_track_rentang_efek(
+    lapisan: &Layer,
+    track: &Track<f32>,
+    nama: &str,
+    maks: f32,
+) -> Result<(), SceneError> {
+    validasi_track_f32(lapisan, nama, track)?;
+    match track {
+        Track::Const(v) => {
+            if !v.is_finite() || *v <= 0.0 || *v > maks {
+                return Err(SceneError::baru(format!(
+                    "lapisan '{}': {nama} harus 0 < nilai <= {maks}, dapat {v}",
+                    lapisan.id
+                )));
+            }
+        }
+        Track::Keyframes(kf) => {
+            if kf.is_empty() {
+                return Err(SceneError::baru(format!(
+                    "lapisan '{}': keyframe {nama} tidak boleh kosong",
+                    lapisan.id
+                )));
+            }
+            for (idx, item) in kf.iter().enumerate() {
+                if !item.v.is_finite() || item.v < 0.0 || item.v > maks {
+                    return Err(SceneError::baru(format!(
+                        "lapisan '{}': keyframe #{idx} {nama} harus 0 <= nilai <= {maks}, dapat {}",
+                        lapisan.id, item.v
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -416,32 +647,27 @@ fn validasi_efek(lapisan: &Layer) -> Result<(), SceneError> {
             lapisan.effects.len()
         )));
     }
-    let mut jenis: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let mut jenis: HashSet<&'static str> = HashSet::new();
     for efek in &lapisan.effects {
         let tipe: &'static str = match efek {
             Effect::Blur { radius } => {
-                validasi_radius_efek(lapisan, *radius, "blur")?;
+                validasi_track_rentang_efek(lapisan, radius, "efek blur radius", RADIUS_EFEK_MAKS)?;
                 "blur"
             }
             Effect::Glow { radius, intensity, color } => {
-                validasi_radius_efek(lapisan, *radius, "glow")?;
-                if !intensity.is_finite() || *intensity <= 0.0 || *intensity > 5.0 {
-                    return Err(SceneError::baru(format!(
-                        "lapisan '{}': glow intensity harus 0 < intensity <= 5, dapat {intensity}",
-                        lapisan.id
-                    )));
-                }
+                validasi_track_rentang_efek(lapisan, radius, "efek glow radius", RADIUS_EFEK_MAKS)?;
+                validasi_track_rentang_efek(lapisan, intensity, "glow intensity", 5.0)?;
                 validasi_warna(lapisan, "glow.color", color)?;
                 "glow"
             }
             Effect::DropShadow { radius, offset, color } => {
-                validasi_radius_efek(lapisan, *radius, "drop_shadow")?;
-                if !offset[0].is_finite() || !offset[1].is_finite() {
-                    return Err(SceneError::baru(format!(
-                        "lapisan '{}': drop_shadow offset harus dua angka berhingga [x, y], dapat {:?}",
-                        lapisan.id, offset
-                    )));
-                }
+                validasi_track_rentang_efek(
+                    lapisan,
+                    radius,
+                    "efek drop_shadow radius",
+                    RADIUS_EFEK_MAKS,
+                )?;
+                validasi_track_vec2(lapisan, "drop_shadow offset", offset)?;
                 validasi_warna(lapisan, "drop_shadow.color", color)?;
                 "drop_shadow"
             }
@@ -456,8 +682,6 @@ fn validasi_efek(lapisan: &Layer) -> Result<(), SceneError> {
     Ok(())
 }
 
-/// Partikel: batasi jumlah hidup (`rate * life`) dan rentang angka agar
-/// kesalahan ketik agen tidak menghasilkan jutaan instans atau NaN.
 #[allow(clippy::too_many_arguments)]
 fn validasi_parameter_partikel(
     lapisan: &Layer,
@@ -622,6 +846,30 @@ fn validasi_track_vec2(
 }
 
 fn validasi_lapisan(lapisan: &Layer) -> Result<(), SceneError> {
+    if let Some(s) = lapisan.start {
+        if !s.is_finite() || s < 0.0 {
+            return Err(SceneError::baru(format!(
+                "lapisan '{}': start harus >= 0 detik, dapat {s}",
+                lapisan.id
+            )));
+        }
+    }
+    if let Some(e) = lapisan.end {
+        if !e.is_finite() || e <= 0.0 {
+            return Err(SceneError::baru(format!(
+                "lapisan '{}': end harus > 0 detik, dapat {e}",
+                lapisan.id
+            )));
+        }
+        if let Some(s) = lapisan.start {
+            if e <= s {
+                return Err(SceneError::baru(format!(
+                    "lapisan '{}': end ({e}) harus > start ({s})",
+                    lapisan.id
+                )));
+            }
+        }
+    }
     validasi_track_vec2(lapisan, "position", &lapisan.position)?;
     validasi_track_f32(lapisan, "rotation", &lapisan.rotation)?;
     validasi_track_f32(lapisan, "scale", &lapisan.scale)?;
@@ -679,18 +927,10 @@ mod tests {
     fn warna_tidak_sah_terdeteksi_dengan_nama_field_akurat() {
         let rusak = CONTOH.replace("\"fill\": \"#2d7ab3\"", "\"fill\": \"merah\"");
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(
-            err.pesan.contains("kotak") && err.pesan.contains("fill"),
-            "pesan harus menyebut id lapisan & field: {}",
-            err.pesan
-        );
+        assert!(err.pesan.contains("kotak") && err.pesan.contains("fill"));
         let rusak_glow = CONTOH_EFEK.replace("\"color\": \"#ffd166\"", "\"color\": \"kuning\"");
         let err_glow = parse_scene(&rusak_glow).unwrap_err();
-        assert!(
-            err_glow.pesan.contains("glow.color"),
-            "pesan harus menyebut glow.color, bukan fill: {}",
-            err_glow.pesan
-        );
+        assert!(err_glow.pesan.contains("glow.color"));
     }
 
     const CONTOH_EFEK: &str = r##"{
@@ -731,18 +971,14 @@ mod tests {
             "\"type\": \"blur\", \"radius\": 20, \"kekuatan\": 3",
         );
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(
-            err.pesan.contains("'kekuatan'") && err.pesan.contains("kabut"),
-            "pesan: {}",
-            err.pesan
-        );
+        assert!(err.pesan.contains("'kekuatan'") && err.pesan.contains("kabut"));
     }
 
     #[test]
     fn radius_efek_di_luar_rentang_ditolak() {
         let rusak = CONTOH_EFEK.replace("\"radius\": 20", "\"radius\": 60");
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(err.pesan.contains("kabut") && err.pesan.contains("radius"), "pesan: {}", err.pesan);
+        assert!(err.pesan.contains("kabut") && err.pesan.contains("radius"));
         let nol = CONTOH_EFEK.replace("\"radius\": 20", "\"radius\": 0");
         assert!(parse_scene(&nol).is_err());
     }
@@ -751,7 +987,7 @@ mod tests {
     fn glow_intensity_nol_ditolak() {
         let rusak = CONTOH_EFEK.replace("\"intensity\": 0.9", "\"intensity\": 0");
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(err.pesan.contains("glow intensity"), "pesan: {}", err.pesan);
+        assert!(err.pesan.contains("glow intensity"));
     }
 
     #[test]
@@ -761,18 +997,14 @@ mod tests {
             "{ \"type\": \"blur\", \"radius\": 20 }, { \"type\": \"blur\", \"radius\": 10 }",
         );
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(err.pesan.contains("lebih dari sekali"), "pesan: {}", err.pesan);
+        assert!(err.pesan.contains("lebih dari sekali"));
     }
 
     #[test]
     fn partikel_melebihi_batas_ditolak_dengan_saran() {
         let rusak = CONTOH_EFEK.replace("\"rate\": 80, \"life\": 2.0", "\"rate\": 5000, \"life\": 10.0");
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(
-            err.pesan.contains("percik") && err.pesan.contains("Turunkan rate atau life"),
-            "pesan: {}",
-            err.pesan
-        );
+        assert!(err.pesan.contains("percik") && err.pesan.contains("Turunkan rate atau life"));
     }
 
     #[test]
@@ -782,7 +1014,7 @@ mod tests {
             "\"rate\": 80, \"life\": 2.0, \"speed_min\": 200, \"speed_max\": 50",
         );
         let err = parse_scene(&rusak).unwrap_err();
-        assert!(err.pesan.contains("speed_min"), "pesan: {}", err.pesan);
+        assert!(err.pesan.contains("speed_min"));
     }
 
     #[test]
@@ -803,20 +1035,67 @@ mod tests {
     }
 
     #[test]
+    fn group_image_audio_teks_lanjutan_dan_efek_ber_track_sah() {
+        let json = r##"{
+            "width": 640, "height": 360, "fps": 30, "duration": 3.0,
+            "audio": [
+                { "src": "bgm.wav", "start": 0.2, "volume": 0.8, "fade_in": 0.5, "fade_out": 0.5 }
+            ],
+            "layers": [
+                {
+                    "id": "grup_kartu",
+                    "start": 0.5,
+                    "end": 2.5,
+                    "position": [320, 180],
+                    "effects": [
+                        { "type": "blur", "radius": [ { "t": 0.5, "v": 16 }, { "t": 1.0, "v": 0 } ] }
+                    ],
+                    "shape": {
+                        "type": "group",
+                        "children": [
+                            { "id": "bg_kartu", "shape": { "type": "image", "src": "logo.png", "width": 120, "height": 80, "radius": 12 } },
+                            { "id": "arab", "shape": { "type": "text", "content": "مرحبا", "font": "a.ttf", "size": 32, "direction": "rtl", "letter_spacing": 1.5, "line_height": 1.3, "font_weight": 700, "fallback_fonts": ["b.ttf"] } }
+                        ]
+                    }
+                }
+            ]
+        }"##;
+        let scene = parse_scene(json).unwrap();
+        assert_eq!(scene.audio.len(), 1);
+        assert_eq!(scene.layers.len(), 1);
+    }
+
+    #[test]
+    fn start_end_terbalik_dan_id_duplikat_di_dalam_group_ditolak() {
+        let bad_time = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 2.0,
+            "layers": [ { "id": "x", "start": 1.5, "end": 1.0, "shape": { "type": "circle", "radius": 10, "fill": "#ffffff" } } ]
+        }"##;
+        assert!(parse_scene(bad_time).is_err());
+
+        let dup_group = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 2.0,
+            "layers": [
+                { "id": "sama", "shape": { "type": "group", "children": [
+                    { "id": "sama", "shape": { "type": "circle", "radius": 10, "fill": "#ffffff" } }
+                ] } }
+            ]
+        }"##;
+        assert!(parse_scene(dup_group).is_err());
+    }
+
+    #[test]
     fn batas_sumber_daya_dan_bezier_divalidasi_sebelum_gpu() {
-        // Dimensi melampaui 8K ditolak.
         let raksasa = CONTOH.replace("\"width\": 640", "\"width\": 20000");
         assert!(parse_scene(&raksasa).is_err());
 
-        // Cubic bezier x1 di luar [0, 1] ditolak.
         let bezier_rusak = CONTOH.replace(
             "\"easing\": \"spring\"",
             "\"easing\": { \"cubic_bezier\": { \"x1\": 1.5, \"y1\": 0.0, \"x2\": 0.5, \"y2\": 1.0 } }",
         );
         let err = parse_scene(&bezier_rusak).unwrap_err();
-        assert!(err.pesan.contains("cubic_bezier"), "pesan: {}", err.pesan);
+        assert!(err.pesan.contains("cubic_bezier"));
 
-        // Lebih dari MAKS_LAPISAN_EFEK (32) lapisan ber-efek ditolak saat validate.
         let mut layers = Vec::new();
         for i in 0..=MAKS_LAPISAN_EFEK {
             layers.push(format!(
@@ -828,7 +1107,7 @@ mod tests {
             layers.join(",")
         );
         let err_efek = parse_scene(&terlalu_banyak).unwrap_err();
-        assert!(err_efek.pesan.contains("lapisan ber-efek"), "pesan: {}", err_efek.pesan);
+        assert!(err_efek.pesan.contains("lapisan ber-efek"));
     }
 
     #[test]
@@ -836,6 +1115,6 @@ mod tests {
         let s = json_schema();
         let v: Value = serde_json::from_str(&s).expect("schema harus JSON sah");
         assert!(v.get("properties").and_then(|p| p.get("layers")).is_some());
-        assert!(s.contains("drop_shadow") && s.contains("particle") && s.contains("cubic_bezier"));
+        assert!(s.contains("drop_shadow") && s.contains("particle") && s.contains("group") && s.contains("AudioTrack"));
     }
 }

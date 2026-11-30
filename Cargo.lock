@@ -1059,6 +1059,7 @@ dependencies = [
  "pollster",
  "scene-core",
  "scene-json",
+ "serde_json",
  "wgpu",
  "winit",
 ]
@@ -1066,6 +1067,9 @@ dependencies = [
 [[package]]
 name = "motion-encode"
 version = "0.1.0"
+dependencies = [
+ "scene-core",
+]
 
 [[package]]
 name = "motion-render"
@@ -1074,6 +1078,7 @@ dependencies = [
  "bytemuck",
  "motion-text",
  "peniko",
+ "png",
  "pollster",
  "scene-core",
  "scene-json",

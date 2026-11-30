@@ -12,6 +12,7 @@ peniko = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }
+png = { workspace = true }
 
 [dev-dependencies]
 scene-json = { workspace = true }

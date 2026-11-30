@@ -1,8 +1,8 @@
 //! scene-core — graf scene + timeline deterministik, tanpa ketergantungan GPU.
 //!
 //! Prinsip utama ala Remotion: render adalah fungsi murni `sample(scene, t)`.
-//! Tipe-tipe di sini juga tipe serialisasi JSON (derive `serde`), sehingga
-//! `scene-json` tinggal membungkus parsing + pesan galat yang ramah agen.
+//! Tipe-tipe di sini juga tipe serialisasi JSON (derive `serde` + `JsonSchema`),
+//! sehingga `scene-json` membungkus parsing, validasi, dan pembuatan JSON Schema.
 
 pub mod easing;
 pub mod particle;
@@ -16,7 +16,10 @@ use track::Track;
 /// untuk validasi dini dan `motion-render` untuk alokasi slot uniform dinamis).
 pub const MAKS_LAPISAN_EFEK: usize = 32;
 
-/// Kanvas output dan tempo waktu.
+/// Batas kedalaman nesting `Shape::Group` untuk mencegah rekursi berlebih.
+pub const MAKS_KEDALAMAN_GROUP: usize = 16;
+
+/// Kanvas output, tempo waktu, lapisan visual, dan track audio opsional.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
@@ -34,20 +37,60 @@ pub struct Scene {
     /// Lapisan-lapisan; digambar berurutan dari pertama (paling bawah) ke terakhir.
     #[serde(default)]
     pub layers: Vec<Layer>,
+    /// Daftar klip audio untuk di-mix dan di-mux (AAC) saat `motion render`.
+    #[serde(default)]
+    pub audio: Vec<AudioTrack>,
 }
 
 fn default_background() -> String {
     "#10141f".to_string()
 }
 
-/// Satu lapisan visual. Posisi lapisan adalah titik pusatnya dalam piksel kanvas.
+/// Satu klip audio pada timeline scene (frame-exact mixing ke 48 kHz stereo).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AudioTrack {
+    /// Path file audio (`.wav` native pure-Rust, atau `.mp3`/`.aac`/`.ogg`/`.flac` via ffmpeg).
+    pub src: String,
+    /// Waktu mulai pemutaran di timeline video dalam detik (default: 0.0).
+    #[serde(default)]
+    pub start: f64,
+    /// Offset potong awal dari dalam file audio sumber dalam detik (default: 0.0).
+    #[serde(default)]
+    pub trim_start: f64,
+    /// Durasi klip yang dimainkan dalam detik; `None` = sampai akhir file atau akhir scene.
+    #[serde(default)]
+    pub duration: Option<f64>,
+    /// Penguatan volume (0.0 = bisu, 1.0 = asli, maks 4.0).
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    /// Durasi fade-in dalam detik (default: 0.0).
+    #[serde(default)]
+    pub fade_in: f64,
+    /// Durasi fade-out dalam detik (default: 0.0).
+    #[serde(default)]
+    pub fade_out: f64,
+}
+
+fn default_volume() -> f32 {
+    1.0
+}
+
+/// Satu lapisan visual. Posisi lapisan adalah titik pusatnya dalam piksel kanvas
+/// (atau relatif terhadap parent bila berada di dalam `Shape::Group`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
     /// Pengenal unik dalam scene; dipakai pesan galat dan debugging.
     pub id: String,
-    /// Bentuk lapisan: rect / circle / text.
+    /// Bentuk lapisan: rect / circle / text / particle / image / group.
     pub shape: Shape,
+    /// Waktu mulai tampil dalam detik (inklusif); `None` = sejak awal scene.
+    #[serde(default)]
+    pub start: Option<f64>,
+    /// Waktu selesai tampil dalam detik (eksklusif); `None` = sampai akhir scene.
+    #[serde(default)]
+    pub end: Option<f64>,
     /// Jejak posisi pusat [x, y] terhadap waktu (default: [0, 0]).
     #[serde(default)]
     pub position: Track<[f32; 2]>,
@@ -60,49 +103,48 @@ pub struct Layer {
     /// Jejak keburaman 0.0-1.0 terhadap waktu (default: 1).
     #[serde(default)]
     pub opacity: Track<f32>,
-    /// Efek pasca-proses per lapisan (fase 3): blur / glow / drop_shadow.
-    /// Maksimal tiga item, satu per jenis; lapisan ber-efek dirender ke
-    /// buffer terpisah lalu dikanvas ulang (lihat README Bagian Efek).
+    /// Efek pasca-proses per lapisan: blur / glow / drop_shadow.
+    /// Parameter numerik menerima konstanta maupun daftar keyframe (`Track`).
     #[serde(default)]
     pub effects: Vec<Effect>,
 }
 
-/// Efek pasca-proses per lapisan. Semua parameter statis (dianimasikan lewat
-/// `opacity`/`scale` lapisan). Radius dalam piksel kanvas.
+/// Efek pasca-proses per lapisan. Parameter `radius`, `intensity`, dan `offset`
+/// mendukung nilai konstan maupun animasi keyframe (`Track`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Effect {
     /// Kabutkan raster lapisan (Gaussian separable dua pass di compute shader).
     Blur {
-        /// Radius kabut dalam piksel (0 < radius <= 40).
-        radius: f32,
+        /// Radius kabut dalam piksel (0 <= radius <= 40; 0 = tanpa blur pada waktu t).
+        radius: Track<f32>,
     },
     /// Cahaya berpendar di sekeliling raster lapisan (bloom aditif).
     Glow {
-        /// Radius pendaran dalam piksel (0 < radius <= 40).
-        radius: f32,
+        /// Radius pendaran dalam piksel (0 <= radius <= 40).
+        radius: Track<f32>,
         /// Kekuatan pendaran 0-5 (default 0.8).
         #[serde(default = "default_intensitas_glow")]
-        intensity: f32,
+        intensity: Track<f32>,
         /// Warna cahaya hex (default putih).
         #[serde(default = "default_fill")]
         color: String,
     },
     /// Bayangan di bawah raster lapisan, dari siluet yang di-blur lalu digeser.
     DropShadow {
-        /// Radius kabut bayangan dalam piksel (0 < radius <= 40).
-        radius: f32,
+        /// Radius kabut bayangan dalam piksel (0 <= radius <= 40).
+        radius: Track<f32>,
         /// Geseran bayangan [x, y] piksel (y positif = ke bawah).
         #[serde(default)]
-        offset: [f32; 2],
+        offset: Track<[f32; 2]>,
         /// Warna bayangan hex; alpha di hex mengatur kepekatan (default hitam).
         #[serde(default = "default_warna_bayangan")]
         color: String,
     },
 }
 
-fn default_intensitas_glow() -> f32 {
-    0.8
+fn default_intensitas_glow() -> Track<f32> {
+    Track::Const(0.8)
 }
 
 fn default_warna_bayangan() -> String {
@@ -122,7 +164,24 @@ pub enum TextAlign {
     Right,
 }
 
-/// Bentuk primitif yang sudah didukung renderer.
+/// Arah dasar penulisan teks (BiDi/RTL).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDirection {
+    /// Deteksi otomatis berdasarkan karakter pertama (default).
+    #[default]
+    Auto,
+    /// Kiri ke kanan (Latin, dll.).
+    Ltr,
+    /// Kanan ke kiri (Arab, Ibrani, dll.).
+    Rtl,
+}
+
+fn default_line_height() -> f32 {
+    1.0
+}
+
+/// Bentuk primitif & kontainer yang didukung renderer.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Shape {
@@ -136,9 +195,7 @@ pub enum Shape {
     },
     /// Lingkaran.
     Circle { radius: f32, fill: String },
-    /// Blok teks (fase 2). Jangkar: `position` = titik baseline baris pertama;
-    /// `align` menentukan sisi mana teks diletakkan relatif terhadap x jangkar.
-    /// Rotasi/skala/opasitas lapisan berlaku pada seluruh blok.
+    /// Blok teks berbasis Parley + Swash + Vello.
     Text {
         /// Isi teks; '\n' memulai baris baru. Tidak boleh kosong.
         content: String,
@@ -152,53 +209,74 @@ pub enum Shape {
         /// Perataan terhadap jangkar (default "left").
         #[serde(default)]
         align: TextAlign,
-        /// Batas lebar baris dalam piksel sebelum dibungkus; 0 = tanpa batas.
+        /// Batas lebar baris dalam piksel sebelum dibungkus; 0 = tanpa pembungkusan.
         #[serde(default)]
         max_width: f32,
+        /// Arah penulisan teks: auto (default) | ltr | rtl.
+        #[serde(default)]
+        direction: TextDirection,
+        /// Jarak ekstra antar karakter dalam piksel (default 0).
+        #[serde(default)]
+        letter_spacing: f32,
+        /// Pengali tinggi baris relatif terhadap metrik font (default 1.0).
+        #[serde(default = "default_line_height")]
+        line_height: f32,
+        /// Berat font (axis variabel `wght`, 100-900); opsional.
+        #[serde(default)]
+        font_weight: Option<f32>,
+        /// Daftar font cadangan berantai bila glyph tidak tersedia di font utama.
+        #[serde(default)]
+        fallback_fonts: Vec<String>,
     },
-    /// Pelepas partikel deterministik (fase 3). Titik emisinya = `position`
-    /// lapisan (ikut rotasi/skala/opasitas lapisan). Semua field punya nilai
-    /// bawaan — `"shape": {"type": "particle"}` sah tanpa parameter tambahan.
+    /// Pelepas partikel deterministik (closed-form CPU).
     Particle {
-        /// Partikel baru per detik (default 60).
         #[serde(default = "default_partikel_rate")]
         rate: f32,
-        /// Umur tiap partikel dalam detik (default 1.2).
         #[serde(default = "default_partikel_life")]
         life: f32,
-        /// Laju awal minimum piksel/detik (default 40).
         #[serde(default = "default_partikel_speed_min")]
         speed_min: f32,
-        /// Laju awal maksimum piksel/detik (default 120).
         #[serde(default = "default_partikel_speed_max")]
         speed_max: f32,
-        /// Arah dasar derajat layar; 0 = kanan, -90 = ke atas (default -90).
         #[serde(default = "default_partikel_angle")]
         angle: f32,
-        /// Sebaran acak dua sisi di sekitar arah, derajat (default 30).
         #[serde(default = "default_partikel_spread")]
         spread: f32,
-        /// Ukuran saat lahir, piksel (default 5).
         #[serde(default = "default_partikel_size_start")]
         size_start: f32,
-        /// Ukuran saat mati, piksel (default 2).
         #[serde(default = "default_partikel_size_end")]
         size_end: f32,
-        /// Percepatan konstan [x, y] piksel/detik² (default [0, 80] jatuh ringan).
         #[serde(default = "default_partikel_gravity")]
         gravity: [f32; 2],
-        /// Warna saat lahir, hex (default "#ffd166").
         #[serde(default = "default_partikel_warna_awal")]
         color_start: String,
-        /// Warna saat mati, hex (default "#ff5d5d").
         #[serde(default = "default_partikel_warna_akhir")]
         color_end: String,
-        /// Kelembutan tepi 0-1 relatif ukuran; 0 = lingkaran tegas (default 0.5).
         #[serde(default = "default_partikel_softness")]
         softness: f32,
-        /// Benih pola acak; scene lain dengan seed berbeda = pola berbeda (default 1).
         #[serde(default = "default_partikel_seed")]
         seed: u32,
+    },
+    /// Gambar PNG (path relatif terhadap file scene JSON).
+    Image {
+        /// Path file gambar PNG.
+        src: String,
+        /// Lebar target dalam piksel (default: lebar asli gambar).
+        #[serde(default)]
+        width: Option<f32>,
+        /// Tinggi target dalam piksel (default: tinggi asli gambar).
+        #[serde(default)]
+        height: Option<f32>,
+        /// Radius sudut membulat untuk clipping (default: 0).
+        #[serde(default)]
+        radius: f32,
+    },
+    /// Grup hierarkis: anak-anak mewarisi transformasi (`position`, `rotation`,
+    /// `scale`) dan `opacity` dari grup induknya.
+    Group {
+        /// Daftar lapisan anak (digambar berurutan z-order lokal).
+        #[serde(default)]
+        children: Vec<Layer>,
     },
 }
 
@@ -246,7 +324,7 @@ fn default_fill() -> String {
     "#ffffff".to_string()
 }
 
-/// Warna RGBA linear 0.0-1.0, hasil parse hex.
+/// Warna RGBA 0.0-1.0, hasil parse hex.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color(pub [f32; 4]);
 
@@ -257,8 +335,6 @@ impl Color {
 }
 
 /// Parse warna hex "#rgb", "#rrggbb", atau "#rrggbbaa".
-/// Kembali `Err((string_asal, alasan))` agar pemanggil bisa membuat
-/// pesan galat yang menyebut lokasi di JSON.
 pub fn parse_color_hex(s: &str) -> Result<Color, String> {
     let hex = s
         .strip_prefix('#')
@@ -267,9 +343,7 @@ pub fn parse_color_hex(s: &str) -> Result<Color, String> {
         3 => {
             let mut v = [0u8; 3];
             for (i, c) in hex.chars().enumerate() {
-                let d = c
-                    .to_digit(16)
-                    .ok_or("bukan digit heksadesimal")? as u8;
+                let d = c.to_digit(16).ok_or("bukan digit heksadesimal")? as u8;
                 v[i] = d * 17;
             }
             (v[0], v[1], v[2], 255u8)
@@ -282,7 +356,11 @@ pub fn parse_color_hex(s: &str) -> Result<Color, String> {
             let b = decode_hex_bytes(hex)?;
             (b[0], b[1], b[2], b[3])
         }
-        n => return Err(format!("panjang warna {n} tidak dikenal; pakai #rgb, #rrggbb, atau #rrggbbaa")),
+        n => {
+            return Err(format!(
+                "panjang warna {n} tidak dikenal; pakai #rgb, #rrggbb, atau #rrggbbaa"
+            ))
+        }
     };
     Ok(Color([
         r as f32 / 255.0,
@@ -316,6 +394,21 @@ pub struct LayerState {
 }
 
 impl Layer {
+    /// Apakah lapisan aktif pada detik `t` berdasarkan jendela `[start, end)`.
+    pub fn aktif_pada(&self, t: f64) -> bool {
+        if let Some(s) = self.start {
+            if t < s {
+                return false;
+            }
+        }
+        if let Some(e) = self.end {
+            if t >= e {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Evaluasi murni: keadaan lapisan pada detik `t`.
     pub fn sample(&self, t: f64) -> LayerState {
         LayerState {
@@ -362,8 +455,28 @@ mod tests {
             duration: 2.0,
             background: default_background(),
             layers: vec![],
+            audio: vec![],
         };
         assert_eq!(s.frame_count(), 60);
         assert!((s.time_of_frame(30) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jendela_waktu_start_end_lapisan() {
+        let l = Layer {
+            id: "a".into(),
+            shape: Shape::Circle { radius: 5.0, fill: "#ffffff".into() },
+            start: Some(0.5),
+            end: Some(1.5),
+            position: Track::default(),
+            rotation: Track::default(),
+            scale: Track::default(),
+            opacity: Track::default(),
+            effects: vec![],
+        };
+        assert!(!l.aktif_pada(0.49));
+        assert!(l.aktif_pada(0.5));
+        assert!(l.aktif_pada(1.0));
+        assert!(!l.aktif_pada(1.5));
     }
 }

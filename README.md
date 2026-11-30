@@ -4,39 +4,43 @@ Kerangka renderer motion native (tanpa browser) untuk *agentic motion* —
 alternatif Remotion yang berjalan langsung di atas GPU melalui **Rust + Vello 0.12 + Parley 0.13 + Swash 0.2 + wgpu 30**
 (satu codebase → backend Vulkan / Metal / DX12 / OpenGL).
 
-**Status: Integrasi Linebender (`vello` + `parley` + `swash` + `wgpu 30`) selesai** —
-seluruh bentuk 2D, teks vektor (BiDi/RTL, Unicode line breaking, tanpa atlas
-pecah saat zoom), dan partikel lunak dirender native oleh Vello di GPU,
-digabung dengan rantai compute shader kustom untuk `effects` (`blur` / `glow`
-/ `drop_shadow`).
+**Status: Seluruh jalur utama v1 selesai** —
+- Renderer 2D vektor **Vello 0.12 + wgpu 30** + **Parley 0.13 + Swash 0.2** (pure Rust, nol `unsafe`)
+- **Scene Graph**: `group` hierarkis, jendela waktu `start`/`end`, `image` (PNG), `rect`, `circle`, `text`, `particle`
+- **Teks lanjutan**: `direction` (`auto`/`ltr`/`rtl`), `letter_spacing`, `line_height`, `font_weight` (variable axis), `fallback_fonts`
+- **Efek ber-track**: `blur` / `glow` / `drop_shadow` dengan parameter `radius`/`intensity`/`offset` yang bisa dianimasikan lewat keyframe
+- **Audio**: multi-track mixing 48 kHz stereo (WAV pure Rust + fallback `ffmpeg`) & mux AAC ke MP4
+- **Encoder**: `--encoder auto|hw|sw` (`h264_videotoolbox` / `h264_nvenc` / `h264_vaapi` + fallback `libx264`)
+- **Kontrak Agen**: `motion validate`, `motion schema` (JSON Schema draft 2020-12), dan **`motion mcp`** (server MCP stdio JSON-RPC 2.0)
 
 ## Struktur workspace
 
 ```
 crates/
-├── scene-core      # Graf scene (+ JsonSchema) + timeline + easing (deterministik, tanpa GPU)
-├── scene-json      # Skema JSON resmi (`schemars`) + `serde_path_to_error` ramah agen
-├── motion-text     # Teks 100% pure Rust & `#![forbid(unsafe_code)]`: Parley (shaping/BiDi/wrap) + Swash
+├── scene-core      # Graf scene (+ JsonSchema, Group, Image, AudioTrack, efek ber-track) + timeline + easing
+├── scene-json      # Skema JSON resmi (`schemars`) + `serde_path_to_error` ramah agen + validasi rekursif
+├── motion-text     # Teks 100% pure Rust & `#![forbid(unsafe_code)]`: Parley (BiDi/wrap/weight/fallback) + Swash
 ├── motion-render   # Renderer 2D vektor Vello 0.12 + wgpu 30 + compute shader efek (`effects.wgsl`)
-├── motion-encode   # Pipa ffmpeg asinkron (stderr + Drop): frame RGBA -> MP4 (h264)
-└── motion-cli      # CLI: render | frame (PNG terkompresi) | validate | preview | schema
+├── motion-encode   # Pipa ffmpeg asinkron (HW/SW encoder + audio mixer WAV/ffmpeg + AAC mux + stderr + Drop)
+└── motion-cli      # CLI: render | frame (PNG) | validate | preview | schema | mcp
 ```
 
 ## Build
 
 ```bash
 cargo build --release        # CLI: target/release/motion
-cargo test                   # 63 uji unit: easing, track, JSON/schema, teks Parley/Swash, partikel, Vello CPU & GPU, encode, preview/PNG
+cargo test                   # 75 uji unit: easing, track, JSON/schema, teks Parley/Swash, partikel, Vello CPU & GPU, audio/encode, MCP/preview/PNG
 ```
 
 Contoh cepat:
 
 ```bash
 cargo run -- validate  examples/hello.json
-cargo run -- render    examples/hello.json hello.mp4
+cargo run -- render    examples/hello.json hello.mp4 --encoder auto
 cargo run -- frame     examples/hello.json 1.0 frame.png
 cargo run -- preview   examples/hello.json      # Space: jeda | R: ulang | Esc: keluar
 cargo run -- schema                             # cetak JSON Schema resmi (draft 2020-12)
+cargo run -- mcp                                # jalankan server MCP over stdio (JSON-RPC 2.0)
 
 # Scene kompleks: melatih semua track (position/rotation/scale/opacity),
 # semua easing (linear, step, ease_in/out/in_out, spring preset + berparameter,
