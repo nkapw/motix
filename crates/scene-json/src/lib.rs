@@ -5,11 +5,13 @@
 //! hints. Also exposes [`json_schema`] generated directly from `scene-core`
 //! types via `schemars`.
 
+use kurbo::BezPath;
 use scene_core::easing::Easing;
 use scene_core::particle::MAX_PARTICLES;
-use scene_core::track::Track;
+use scene_core::track::{ColorTrack, ScaleValue, Track};
 use scene_core::{
-    parse_color_hex, AudioTrack, Effect, Layer, Scene, Shape, MAX_EFFECT_LAYERS, MAX_GROUP_DEPTH,
+    parse_color_hex, AudioTrack, ClipShape, Effect, Fill, GradientSpec, Layer, Scene, Shape,
+    StrokeStyle, MAX_EFFECT_LAYERS, MAX_GROUP_DEPTH,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -80,17 +82,28 @@ fn resolve_path(base_dir: &Path, path: &mut String) {
 fn resolve_layers_recursive(base_dir: &Path, layers: &mut [Layer]) {
     for layer in layers {
         match &mut layer.shape {
-            Shape::Text { font, fallback_fonts, .. } => {
+            Shape::Text { font, fallback_fonts, spans, .. } => {
                 resolve_path(base_dir, font);
                 for fb in fallback_fonts {
                     resolve_path(base_dir, fb);
                 }
+                for span in spans {
+                    if let Some(sf) = &mut span.font {
+                        resolve_path(base_dir, sf);
+                    }
+                }
             }
-            Shape::Image { src, .. } => {
+            Shape::Image { src, .. }
+            | Shape::Svg { src, .. }
+            | Shape::Lottie { src, .. }
+            | Shape::Video { src, .. } => {
                 resolve_path(base_dir, src);
             }
-            Shape::Group { children } => {
+            Shape::Group { children, mask, .. } => {
                 resolve_layers_recursive(base_dir, children);
+                if let Some(m) = mask {
+                    resolve_layers_recursive(base_dir, std::slice::from_mut(m.as_mut()));
+                }
             }
             _ => {}
         }
@@ -100,13 +113,20 @@ fn resolve_layers_recursive(base_dir: &Path, layers: &mut [Layer]) {
 fn verify_layer_assets(layers: &[Layer]) -> Result<(), SceneError> {
     for layer in layers {
         match &layer.shape {
-            Shape::Text { font, fallback_fonts, .. } => {
+            Shape::Text { font, fallback_fonts, spans, .. } => {
                 motix_text::FontFace::from_file(font)
                     .map_err(|e| SceneError::new(format!("layer '{}': {e}", layer.id)))?;
                 for fb in fallback_fonts {
                     motix_text::FontFace::from_file(fb).map_err(|e| {
                         SceneError::new(format!("layer '{}' fallback_fonts: {e}", layer.id))
                     })?;
+                }
+                for (idx, span) in spans.iter().enumerate() {
+                    if let Some(sf) = &span.font {
+                        motix_text::FontFace::from_file(sf).map_err(|e| {
+                            SceneError::new(format!("layer '{}' spans[{idx}].font: {e}", layer.id))
+                        })?;
+                    }
                 }
             }
             Shape::Image { src, .. } => {
@@ -117,8 +137,35 @@ fn verify_layer_assets(layers: &[Layer]) -> Result<(), SceneError> {
                     )));
                 }
             }
-            Shape::Group { children } => {
+            Shape::Svg { src, .. } => {
+                if !Path::new(src).is_file() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': SVG file '{}' not found",
+                        layer.id, src
+                    )));
+                }
+            }
+            Shape::Lottie { src, .. } => {
+                if !Path::new(src).is_file() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': Lottie file '{}' not found",
+                        layer.id, src
+                    )));
+                }
+            }
+            Shape::Video { src, .. } => {
+                if !Path::new(src).is_file() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': video file '{}' not found",
+                        layer.id, src
+                    )));
+                }
+            }
+            Shape::Group { children, mask, .. } => {
                 verify_layer_assets(children)?;
+                if let Some(m) = mask {
+                    verify_layer_assets(std::slice::from_ref(m.as_ref()))?;
+                }
             }
             _ => {}
         }
@@ -168,12 +215,75 @@ pub fn parse_scene_value(value: &Value) -> Result<Scene, SceneError> {
     Ok(scene)
 }
 
+fn validate_gradient_keys(layer_id: &str, fill: &Value) -> Result<(), SceneError> {
+    const LINEAR_KEYS: [&str; 4] = ["type", "start", "end", "stops"];
+    const RADIAL_KEYS: [&str; 4] = ["type", "center", "radius", "stops"];
+    let Some(obj) = fill.as_object() else {
+        return Ok(());
+    };
+    let allowed: &[&str] = match obj.get("type").and_then(Value::as_str) {
+        Some("linear") => &LINEAR_KEYS,
+        Some("radial") => &RADIAL_KEYS,
+        _ => &[],
+    };
+    if !allowed.is_empty() {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(SceneError::new(format!(
+                    "unknown field '{key}' in gradient fill of layer '{layer_id}'. \
+                     Valid fields: {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_clip_keys(layer_id: &str, clip: &Value) -> Result<(), SceneError> {
+    const CLIP_RECT_KEYS: [&str; 5] = ["type", "width", "height", "radius", "position"];
+    const CLIP_CIRCLE_KEYS: [&str; 3] = ["type", "radius", "position"];
+    const CLIP_PATH_KEYS: [&str; 3] = ["type", "d", "position"];
+    let Some(obj) = clip.as_object() else {
+        return Ok(());
+    };
+    let allowed: &[&str] = match obj.get("type").and_then(Value::as_str) {
+        Some("rect") => &CLIP_RECT_KEYS,
+        Some("circle") => &CLIP_CIRCLE_KEYS,
+        Some("path") => &CLIP_PATH_KEYS,
+        _ => &[],
+    };
+    if !allowed.is_empty() {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(SceneError::new(format!(
+                    "unknown field '{key}' in clip shape of layer '{layer_id}'. \
+                     Valid fields: {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
-    const RECT_KEYS: [&str; 5] = ["type", "width", "height", "radius", "fill"];
-    const CIRCLE_KEYS: [&str; 3] = ["type", "radius", "fill"];
-    const TEXT_KEYS: [&str; 12] = [
+    const RECT_KEYS: [&str; 8] = [
+        "type",
+        "width",
+        "height",
+        "radius",
+        "fill",
+        "stroke",
+        "trim_start",
+        "trim_end",
+    ];
+    const CIRCLE_KEYS: [&str; 6] = ["type", "radius", "fill", "stroke", "trim_start", "trim_end"];
+    const PATH_KEYS: [&str; 6] = ["type", "d", "fill", "stroke", "trim_start", "trim_end"];
+    const TEXT_KEYS: [&str; 16] = [
         "type",
         "content",
+        "spans",
         "font",
         "size",
         "fill",
@@ -184,8 +294,11 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
         "line_height",
         "font_weight",
         "fallback_fonts",
+        "reveal",
+        "reveal_mode",
+        "background",
     ];
-    const PARTICLE_KEYS: [&str; 14] = [
+    const PARTICLE_KEYS: [&str; 16] = [
         "type",
         "rate",
         "life",
@@ -200,13 +313,36 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
         "color_end",
         "softness",
         "seed",
+        "turbulence",
+        "turbulence_freq",
     ];
     const IMAGE_KEYS: [&str; 5] = ["type", "src", "width", "height", "radius"];
-    const GROUP_KEYS: [&str; 2] = ["type", "children"];
+    const SVG_KEYS: [&str; 4] = ["type", "src", "width", "height"];
+    const LOTTIE_KEYS: [&str; 7] = [
+        "type",
+        "src",
+        "width",
+        "height",
+        "speed",
+        "loop_playback",
+        "time_offset",
+    ];
+    const VIDEO_KEYS: [&str; 8] = [
+        "type",
+        "src",
+        "width",
+        "height",
+        "radius",
+        "trim_start",
+        "speed",
+        "loop_playback",
+    ];
+    const GROUP_KEYS: [&str; 5] = ["type", "children", "layout", "clip", "mask"];
     const KEYFRAME_KEYS: [&str; 3] = ["t", "v", "easing"];
     const BLUR_KEYS: [&str; 2] = ["type", "radius"];
-    const GLOW_KEYS: [&str; 4] = ["type", "radius", "intensity", "color"];
+    const GLOW_KEYS: [&str; 5] = ["type", "radius", "intensity", "color", "color_outer"];
     const SHADOW_KEYS: [&str; 4] = ["type", "radius", "offset", "color"];
+    const MOTION_BLUR_KEYS: [&str; 3] = ["type", "angle", "distance"];
 
     for layer in layers {
         let layer_id = layer.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -215,9 +351,13 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
             let allowed: &[&str] = match kind {
                 Some("rect") => &RECT_KEYS,
                 Some("circle") => &CIRCLE_KEYS,
+                Some("path") => &PATH_KEYS,
                 Some("text") => &TEXT_KEYS,
                 Some("particle") => &PARTICLE_KEYS,
                 Some("image") => &IMAGE_KEYS,
+                Some("svg") => &SVG_KEYS,
+                Some("lottie") => &LOTTIE_KEYS,
+                Some("video") => &VIDEO_KEYS,
                 Some("group") => &GROUP_KEYS,
                 _ => &[],
             };
@@ -234,9 +374,34 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
                     }
                 }
             }
+            if let Some(fill) = shape.get("fill") {
+                validate_gradient_keys(layer_id, fill)?;
+            }
+            if kind == Some("text") {
+                if let Some(spans) = shape.get("spans").and_then(Value::as_array) {
+                    for span in spans {
+                        if let Some(fill) = span.get("fill") {
+                            validate_gradient_keys(layer_id, fill)?;
+                        }
+                    }
+                }
+                if let Some(bg) = shape.get("background") {
+                    if let Some(fill) = bg.get("fill") {
+                        validate_gradient_keys(layer_id, fill)?;
+                    }
+                }
+            }
             if kind == Some("group") {
                 if let Some(children) = shape.get("children").and_then(Value::as_array) {
                     validate_layer_list_keys(children)?;
+                }
+                if let Some(clip) = shape.get("clip") {
+                    validate_clip_keys(layer_id, clip)?;
+                }
+                if let Some(mask) = shape.get("mask") {
+                    if mask.is_object() {
+                        validate_layer_list_keys(std::slice::from_ref(mask))?;
+                    }
                 }
             }
         }
@@ -246,6 +411,7 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
                     Some("blur") => &BLUR_KEYS,
                     Some("glow") => &GLOW_KEYS,
                     Some("drop_shadow") => &SHADOW_KEYS,
+                    Some("motion_blur") => &MOTION_BLUR_KEYS,
                     _ => &[],
                 };
                 if !allowed.is_empty() {
@@ -263,7 +429,7 @@ fn validate_layer_list_keys(layers: &[Value]) -> Result<(), SceneError> {
                 }
             }
         }
-        for prop in ["position", "rotation", "scale", "opacity"] {
+        for prop in ["position", "anchor", "pivot", "rotation", "scale", "opacity"] {
             if let Some(kf) = layer.get(prop).and_then(Value::as_array) {
                 for item in kf {
                     if let Some(obj) = item.as_object() {
@@ -335,6 +501,114 @@ struct ValidationContext<'a> {
     seen_ids: HashSet<&'a str>,
     total_layers: usize,
     effect_layer_count: usize,
+    audio_count: usize,
+}
+
+fn validate_easing_ctx(
+    owner: &str,
+    prop: &str,
+    idx: usize,
+    easing: Easing,
+) -> Result<(), SceneError> {
+    match easing {
+        Easing::CubicBezier { x1, y1, x2, y2 } => {
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                return Err(SceneError::new(format!(
+                    "{owner}: keyframe #{idx} {prop} cubic_bezier control points must be finite"
+                )));
+            }
+            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+                return Err(SceneError::new(format!(
+                    "{owner}: keyframe #{idx} {prop} cubic_bezier x1 ({x1}) and x2 ({x2}) must be in 0.0..=1.0"
+                )));
+            }
+        }
+        Easing::Spring { stiffness, damping } => {
+            if !stiffness.is_finite() || stiffness <= 0.0 {
+                return Err(SceneError::new(format!(
+                    "{owner}: keyframe #{idx} {prop} spring stiffness must be > 0, got {stiffness}"
+                )));
+            }
+            if !damping.is_finite() || damping < 0.0 {
+                return Err(SceneError::new(format!(
+                    "{owner}: keyframe #{idx} {prop} spring damping must be >= 0, got {damping}"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_camera(cam: &scene_core::Camera2D) -> Result<(), SceneError> {
+    cam.position
+        .validate()
+        .map_err(|e| SceneError::new(format!("scene.camera: keyframe #{} position is not sorted by `t`", e.index)))?;
+    match &cam.position {
+        Track::Const(v) => {
+            if !v[0].is_finite() || !v[1].is_finite() {
+                return Err(SceneError::new(
+                    "scene.camera.position must be two finite numbers [x, y]",
+                ));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                if !item.v[0].is_finite() || !item.v[1].is_finite() {
+                    return Err(SceneError::new(format!(
+                        "scene.camera.position keyframe #{idx} must be two finite numbers [x, y]"
+                    )));
+                }
+                validate_easing_ctx("scene.camera", "position", idx, item.easing)?;
+            }
+        }
+    }
+
+    cam.zoom
+        .validate()
+        .map_err(|e| SceneError::new(format!("scene.camera: keyframe #{} zoom is not sorted by `t`", e.index)))?;
+    match &cam.zoom {
+        Track::Const(z) => {
+            if !z.is_finite() || *z <= 0.0 {
+                return Err(SceneError::new(format!(
+                    "scene.camera.zoom must be > 0, got {z}"
+                )));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                if !item.v.is_finite() || item.v <= 0.0 {
+                    return Err(SceneError::new(format!(
+                        "scene.camera.zoom keyframe #{idx} must be > 0, got {}",
+                        item.v
+                    )));
+                }
+                validate_easing_ctx("scene.camera", "zoom", idx, item.easing)?;
+            }
+        }
+    }
+
+    cam.rotation
+        .validate()
+        .map_err(|e| SceneError::new(format!("scene.camera: keyframe #{} rotation is not sorted by `t`", e.index)))?;
+    match &cam.rotation {
+        Track::Const(r) => {
+            if !r.is_finite() {
+                return Err(SceneError::new("scene.camera.rotation must be a finite number"));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                if !item.v.is_finite() {
+                    return Err(SceneError::new(format!(
+                        "scene.camera.rotation keyframe #{idx} must be a finite number"
+                    )));
+                }
+                validate_easing_ctx("scene.camera", "rotation", idx, item.easing)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_semantics(scene: &Scene) -> Result<(), SceneError> {
@@ -364,10 +638,15 @@ fn validate_semantics(scene: &Scene) -> Result<(), SceneError> {
     parse_color_hex(&scene.background)
         .map_err(|reason| SceneError::new(format!("invalid scene.background: {reason}")))?;
 
+    if let Some(cam) = &scene.camera {
+        validate_camera(cam)?;
+    }
+
     let mut ctx = ValidationContext {
         seen_ids: HashSet::new(),
         total_layers: 0,
         effect_layer_count: 0,
+        audio_count: scene.audio.len(),
     };
     validate_layer_list(&scene.layers, 0, &mut ctx)?;
 
@@ -443,7 +722,7 @@ fn validate_layer_list<'a>(
                 "layer count exceeds the limit of {MAX_LAYERS} per scene"
             )));
         }
-        validate_layer(layer)?;
+        validate_layer(layer, ctx.audio_count)?;
         if !ctx.seen_ids.insert(&layer.id) {
             return Err(SceneError::new(format!(
                 "duplicate layer id '{}'. Use unique layer IDs so diagnostics identify the exact layer",
@@ -454,7 +733,15 @@ fn validate_layer_list<'a>(
             ctx.effect_layer_count += 1;
         }
         match &layer.shape {
-            Shape::Rect { width, height, radius, fill } => {
+            Shape::Rect {
+                width,
+                height,
+                radius,
+                fill,
+                stroke,
+                trim_start,
+                trim_end,
+            } => {
                 if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
                     return Err(SceneError::new(format!(
                         "layer '{}': rect width and height must be finite numbers > 0",
@@ -467,39 +754,101 @@ fn validate_layer_list<'a>(
                         layer.id
                     )));
                 }
-                validate_color(layer, "fill", fill)?;
+                validate_fill_and_stroke(layer, fill.as_ref(), stroke.as_ref())?;
+                validate_trim(layer, trim_start, trim_end)?;
             }
-            Shape::Circle { radius, fill } => {
+            Shape::Circle { radius, fill, stroke, trim_start, trim_end } => {
                 if !radius.is_finite() || *radius <= 0.0 {
                     return Err(SceneError::new(format!(
                         "layer '{}': circle radius must be a finite number > 0",
                         layer.id
                     )));
                 }
-                validate_color(layer, "fill", fill)?;
+                validate_fill_and_stroke(layer, fill.as_ref(), stroke.as_ref())?;
+                validate_trim(layer, trim_start, trim_end)?;
+            }
+            Shape::Path { d, fill, stroke, trim_start, trim_end } => {
+                validate_svg_path(layer, "d", d)?;
+                validate_fill_and_stroke(layer, fill.as_ref(), stroke.as_ref())?;
+                validate_trim(layer, trim_start, trim_end)?;
             }
             Shape::Text {
                 content,
+                spans,
                 size,
                 fill,
                 max_width,
                 letter_spacing,
                 line_height,
                 font_weight,
+                reveal,
+                background,
                 ..
             } => {
-                if content.trim().is_empty() {
-                    return Err(SceneError::new(format!(
-                        "layer '{}': text content must not be empty",
-                        layer.id
-                    )));
-                }
-                if content.len() > MAX_TEXT_BYTES {
-                    return Err(SceneError::new(format!(
-                        "layer '{}': text content is too long ({} bytes, maximum {MAX_TEXT_BYTES} bytes)",
-                        layer.id,
-                        content.len()
-                    )));
+                if spans.is_empty() {
+                    if content.trim().is_empty() {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': text content must not be empty",
+                            layer.id
+                        )));
+                    }
+                    if content.len() > MAX_TEXT_BYTES {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': text content is too long ({} bytes, maximum {MAX_TEXT_BYTES} bytes)",
+                            layer.id,
+                            content.len()
+                        )));
+                    }
+                } else {
+                    if !content.is_empty() {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': specify either `content` or `spans`, not both",
+                            layer.id
+                        )));
+                    }
+                    let total_bytes: usize = spans.iter().map(|s| s.text.len()).sum();
+                    if total_bytes > MAX_TEXT_BYTES {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': combined spans text is too long ({total_bytes} bytes, maximum {MAX_TEXT_BYTES} bytes)",
+                            layer.id
+                        )));
+                    }
+                    let has_visible = spans.iter().any(|s| !s.text.trim().is_empty());
+                    if !has_visible {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': text spans must contain at least one non-whitespace character",
+                            layer.id
+                        )));
+                    }
+                    for (idx, span) in spans.iter().enumerate() {
+                        if let Some(sz) = span.size {
+                            if !sz.is_finite() || sz <= 0.0 || sz > MAX_FONT_SIZE {
+                                return Err(SceneError::new(format!(
+                                    "layer '{}': spans[{idx}].size must satisfy 0 < size <= {MAX_FONT_SIZE}, got {sz}",
+                                    layer.id
+                                )));
+                            }
+                        }
+                        if let Some(w) = span.font_weight {
+                            if !w.is_finite() || !(1.0..=1000.0).contains(&w) {
+                                return Err(SceneError::new(format!(
+                                    "layer '{}': spans[{idx}].font_weight must be in 1..=1000, got {w}",
+                                    layer.id
+                                )));
+                            }
+                        }
+                        if let Some(ls) = span.letter_spacing {
+                            if !ls.is_finite() {
+                                return Err(SceneError::new(format!(
+                                    "layer '{}': spans[{idx}].letter_spacing must be finite",
+                                    layer.id
+                                )));
+                            }
+                        }
+                        if let Some(f) = &span.fill {
+                            validate_fill(layer, &format!("spans[{idx}].fill"), f)?;
+                        }
+                    }
                 }
                 if !size.is_finite() || *size <= 0.0 || *size > MAX_FONT_SIZE {
                     return Err(SceneError::new(format!(
@@ -533,7 +882,27 @@ fn validate_layer_list<'a>(
                         )));
                     }
                 }
-                validate_color(layer, "fill", fill)?;
+                validate_fill(layer, "fill", fill)?;
+                validate_trim_track(layer, "reveal", reveal)?;
+                if let Some(bg) = background {
+                    validate_fill(layer, "background.fill", &bg.fill)?;
+                    let [px, py] = bg.padding.to_xy();
+                    if !px.is_finite() || !py.is_finite() || px < 0.0 || py < 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': background.padding must be finite and >= 0",
+                            layer.id
+                        )));
+                    }
+                    if !bg.radius.is_finite() || bg.radius < 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': background.radius must be >= 0, got {}",
+                            layer.id, bg.radius
+                        )));
+                    }
+                    if let Some(s) = &bg.stroke {
+                        validate_stroke(layer, s)?;
+                    }
+                }
             }
             Shape::Particle {
                 rate,
@@ -548,11 +917,13 @@ fn validate_layer_list<'a>(
                 color_start,
                 color_end,
                 softness,
+                turbulence,
+                turbulence_freq,
                 ..
             } => {
                 validate_particle_params(
                     layer, rate, life, speed_min, speed_max, angle, spread, size_start, size_end,
-                    gravity, softness,
+                    gravity, softness, turbulence, turbulence_freq,
                 )?;
                 validate_color(layer, "color_start", color_start)?;
                 validate_color(layer, "color_end", color_end)?;
@@ -587,8 +958,131 @@ fn validate_layer_list<'a>(
                     )));
                 }
             }
-            Shape::Group { children } => {
+            Shape::Svg { src, width, height } => {
+                if src.trim().is_empty() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': svg src must not be empty",
+                        layer.id
+                    )));
+                }
+                if let Some(w) = width {
+                    if !w.is_finite() || *w <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': svg width must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if let Some(h) = height {
+                    if !h.is_finite() || *h <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': svg height must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+            }
+            Shape::Lottie { src, width, height, speed, time_offset, .. } => {
+                if src.trim().is_empty() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': lottie src must not be empty",
+                        layer.id
+                    )));
+                }
+                if let Some(w) = width {
+                    if !w.is_finite() || *w <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': lottie width must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if let Some(h) = height {
+                    if !h.is_finite() || *h <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': lottie height must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if !speed.is_finite() || *speed <= 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': lottie speed must be > 0, got {speed}",
+                        layer.id
+                    )));
+                }
+                if !time_offset.is_finite() || *time_offset < 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': lottie time_offset must be >= 0, got {time_offset}",
+                        layer.id
+                    )));
+                }
+            }
+            Shape::Video { src, width, height, radius, trim_start, speed, .. } => {
+                if src.trim().is_empty() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': video src must not be empty",
+                        layer.id
+                    )));
+                }
+                if let Some(w) = width {
+                    if !w.is_finite() || *w <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': video width must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if let Some(h) = height {
+                    if !h.is_finite() || *h <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': video height must be > 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if !radius.is_finite() || *radius < 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': video radius must be >= 0",
+                        layer.id
+                    )));
+                }
+                if !trim_start.is_finite() || *trim_start < 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': video trim_start must be >= 0",
+                        layer.id
+                    )));
+                }
+                if !speed.is_finite() || *speed <= 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': video speed must be > 0, got {speed}",
+                        layer.id
+                    )));
+                }
+            }
+            Shape::Group { children, layout, clip, mask } => {
+                if let Some(gl) = layout {
+                    if !gl.gap.is_finite() || gl.gap < 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': group layout.gap must be finite and >= 0, got {}",
+                            layer.id, gl.gap
+                        )));
+                    }
+                    let [px, py] = gl.padding.to_xy();
+                    if !px.is_finite() || !py.is_finite() || px < 0.0 || py < 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': group layout.padding must be finite and >= 0",
+                            layer.id
+                        )));
+                    }
+                }
+                if let Some(c) = clip {
+                    validate_clip(layer, c)?;
+                }
                 validate_layer_list(children, depth + 1, ctx)?;
+                if let Some(m) = mask {
+                    validate_layer_list(std::slice::from_ref(m.as_ref()), depth + 1, ctx)?;
+                }
             }
         }
         validate_effects(layer)?;
@@ -635,11 +1129,11 @@ fn validate_effect_track_range(
     Ok(())
 }
 
-/// Validates per-layer effects: at most 3 effects, at most one per kind, with bounded parameters.
+/// Validates per-layer effects: at most 4 effects, at most one per kind, with bounded parameters.
 fn validate_effects(layer: &Layer) -> Result<(), SceneError> {
-    if layer.effects.len() > 3 {
+    if layer.effects.len() > 4 {
         return Err(SceneError::new(format!(
-            "layer '{}': at most 3 effects per layer (one blur, one glow, one drop_shadow), got {}",
+            "layer '{}': at most 4 effects per layer (blur, glow, drop_shadow, motion_blur), got {}",
             layer.id,
             layer.effects.len()
         )));
@@ -651,10 +1145,13 @@ fn validate_effects(layer: &Layer) -> Result<(), SceneError> {
                 validate_effect_track_range(layer, radius, "blur radius", MAX_EFFECT_RADIUS)?;
                 "blur"
             }
-            Effect::Glow { radius, intensity, color } => {
+            Effect::Glow { radius, intensity, color, color_outer } => {
                 validate_effect_track_range(layer, radius, "glow radius", MAX_EFFECT_RADIUS)?;
                 validate_effect_track_range(layer, intensity, "glow intensity", 5.0)?;
-                validate_color(layer, "glow.color", color)?;
+                validate_color_track(layer, "glow.color", color)?;
+                if let Some(co) = color_outer {
+                    validate_color_track(layer, "glow.color_outer", co)?;
+                }
                 "glow"
             }
             Effect::DropShadow { radius, offset, color } => {
@@ -665,8 +1162,13 @@ fn validate_effects(layer: &Layer) -> Result<(), SceneError> {
                     MAX_EFFECT_RADIUS,
                 )?;
                 validate_track_vec2(layer, "drop_shadow offset", offset)?;
-                validate_color(layer, "drop_shadow.color", color)?;
+                validate_color_track(layer, "drop_shadow.color", color)?;
                 "drop_shadow"
+            }
+            Effect::MotionBlur { angle, distance } => {
+                validate_track_f32(layer, "motion_blur angle", angle)?;
+                validate_effect_track_range(layer, distance, "motion_blur distance", 64.0)?;
+                "motion_blur"
             }
         };
         if !kinds.insert(kind) {
@@ -692,6 +1194,8 @@ fn validate_particle_params(
     size_end: &f32,
     gravity: &[f32; 2],
     softness: &f32,
+    turbulence: &f32,
+    turbulence_freq: &f32,
 ) -> Result<(), SceneError> {
     let check_finite = |name: &str, v: f32, cond: &dyn Fn(f32) -> bool, hint: &str| {
         if !v.is_finite() || !cond(v) {
@@ -731,6 +1235,8 @@ fn validate_particle_params(
         )));
     }
     check_finite("softness", *softness, &|v| (0.0..=4.0).contains(&v), "softness must be in 0..=4")?;
+    check_finite("turbulence", *turbulence, &|v| v >= 0.0, "turbulence must be >= 0 pixels")?;
+    check_finite("turbulence_freq", *turbulence_freq, &|v| v > 0.0, "turbulence_freq must be > 0 Hz")?;
     Ok(())
 }
 
@@ -741,44 +1247,280 @@ fn validate_color(layer: &Layer, field: &str, color: &str) -> Result<(), SceneEr
     Ok(())
 }
 
+fn validate_color_track(layer: &Layer, field: &str, track: &ColorTrack) -> Result<(), SceneError> {
+    track.validate().map_err(|e| {
+        SceneError::new(format!(
+            "layer '{}': keyframe #{} {field} is not sorted by `t`",
+            layer.id, e.index
+        ))
+    })?;
+    match track {
+        Track::Const(c) => validate_color(layer, field, c)?,
+        Track::Keyframes(kf) => {
+            if kf.is_empty() {
+                return Err(SceneError::new(format!(
+                    "layer '{}': {field} keyframes must not be empty",
+                    layer.id
+                )));
+            }
+            for (idx, item) in kf.iter().enumerate() {
+                validate_color(layer, &format!("{field} keyframe #{idx}"), &item.v)?;
+                validate_easing(layer, field, idx, item.easing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_fill(layer: &Layer, field: &str, fill: &Fill) -> Result<(), SceneError> {
+    match fill {
+        Fill::Solid(track) => validate_color_track(layer, field, track),
+        Fill::Gradient(spec) => {
+            let stops = match spec {
+                GradientSpec::Linear { start, end, stops } => {
+                    if !start[0].is_finite()
+                        || !start[1].is_finite()
+                        || !end[0].is_finite()
+                        || !end[1].is_finite()
+                    {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': linear gradient start and end must be finite [x, y] points",
+                            layer.id
+                        )));
+                    }
+                    stops
+                }
+                GradientSpec::Radial { center, radius, stops } => {
+                    if !center[0].is_finite() || !center[1].is_finite() {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': radial gradient center must be finite [x, y]",
+                            layer.id
+                        )));
+                    }
+                    if !radius.is_finite() || *radius <= 0.0 {
+                        return Err(SceneError::new(format!(
+                            "layer '{}': radial gradient radius must be > 0, got {radius}",
+                            layer.id
+                        )));
+                    }
+                    stops
+                }
+            };
+            if stops.len() < 2 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': gradient fill must have at least 2 color stops, got {}",
+                    layer.id,
+                    stops.len()
+                )));
+            }
+            for (idx, stop) in stops.iter().enumerate() {
+                if !stop.offset.is_finite() || !(0.0..=1.0).contains(&stop.offset) {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': gradient stop #{idx} offset must be in 0.0..=1.0, got {}",
+                        layer.id, stop.offset
+                    )));
+                }
+                validate_color_track(layer, &format!("fill.stops[{idx}].color"), &stop.color)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_stroke(layer: &Layer, stroke: &StrokeStyle) -> Result<(), SceneError> {
+    validate_color_track(layer, "stroke.color", &stroke.color)?;
+    validate_track_f32(layer, "stroke.width", &stroke.width)?;
+    match &stroke.width {
+        Track::Const(w) => {
+            if !w.is_finite() || *w <= 0.0 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': stroke.width must be > 0, got {w}",
+                    layer.id
+                )));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                if !item.v.is_finite() || item.v < 0.0 {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': keyframe #{idx} stroke.width must be >= 0, got {}",
+                        layer.id, item.v
+                    )));
+                }
+            }
+        }
+    }
+    if !stroke.dash.is_empty() {
+        let mut sum = 0.0f32;
+        for (idx, d) in stroke.dash.iter().enumerate() {
+            if !d.is_finite() || *d < 0.0 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': stroke.dash[{idx}] must be a finite number >= 0, got {d}",
+                    layer.id
+                )));
+            }
+            sum += *d;
+        }
+        if sum <= 0.0 {
+            return Err(SceneError::new(format!(
+                "layer '{}': stroke.dash values must have a positive sum",
+                layer.id
+            )));
+        }
+    }
+    validate_track_f32(layer, "stroke.dash_offset", &stroke.dash_offset)?;
+    Ok(())
+}
+
+fn validate_fill_and_stroke(
+    layer: &Layer,
+    fill: Option<&Fill>,
+    stroke: Option<&StrokeStyle>,
+) -> Result<(), SceneError> {
+    if fill.is_none() && stroke.is_none() {
+        return Err(SceneError::new(format!(
+            "layer '{}': shape must specify at least `fill` or `stroke`",
+            layer.id
+        )));
+    }
+    if let Some(f) = fill {
+        validate_fill(layer, "fill", f)?;
+    }
+    if let Some(s) = stroke {
+        validate_stroke(layer, s)?;
+    }
+    Ok(())
+}
+
+fn validate_trim_track(layer: &Layer, name: &str, track: &Track<f32>) -> Result<(), SceneError> {
+    validate_track_f32(layer, name, track)?;
+    match track {
+        Track::Const(v) => {
+            if !(0.0..=1.0).contains(v) {
+                return Err(SceneError::new(format!(
+                    "layer '{}': {name} must be in 0.0..=1.0, got {v}",
+                    layer.id
+                )));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                if !(0.0..=1.0).contains(&item.v) {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': keyframe #{idx} {name} must be in 0.0..=1.0, got {}",
+                        layer.id, item.v
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_trim(
+    layer: &Layer,
+    trim_start: &Track<f32>,
+    trim_end: &Track<f32>,
+) -> Result<(), SceneError> {
+    validate_trim_track(layer, "trim_start", trim_start)?;
+    validate_trim_track(layer, "trim_end", trim_end)?;
+    Ok(())
+}
+
+fn validate_svg_path(layer: &Layer, field: &str, d: &str) -> Result<(), SceneError> {
+    if d.trim().is_empty() {
+        return Err(SceneError::new(format!(
+            "layer '{}': path {field} must not be empty",
+            layer.id
+        )));
+    }
+    BezPath::from_svg(d).map_err(|e| {
+        SceneError::new(format!(
+            "layer '{}': invalid SVG path `{field}`: {e}",
+            layer.id
+        ))
+    })?;
+    Ok(())
+}
+
+fn validate_clip(layer: &Layer, clip: &ClipShape) -> Result<(), SceneError> {
+    match clip {
+        ClipShape::Rect { width, height, radius, position } => {
+            if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': clip rect width and height must be finite numbers > 0",
+                    layer.id
+                )));
+            }
+            if !radius.is_finite() || *radius < 0.0 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': clip rect radius must be >= 0, got {radius}",
+                    layer.id
+                )));
+            }
+            validate_track_vec2(layer, "clip.position", position)?;
+        }
+        ClipShape::Circle { radius, position } => {
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err(SceneError::new(format!(
+                    "layer '{}': clip circle radius must be > 0, got {radius}",
+                    layer.id
+                )));
+            }
+            validate_track_vec2(layer, "clip.position", position)?;
+        }
+        ClipShape::Path { d, position } => {
+            validate_svg_path(layer, "clip.d", d)?;
+            validate_track_vec2(layer, "clip.position", position)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_track_scale(
+    layer: &Layer,
+    prop: &str,
+    track: &Track<ScaleValue>,
+) -> Result<(), SceneError> {
+    track.validate().map_err(|e| {
+        SceneError::new(format!(
+            "layer '{}': keyframe #{} {prop} is not sorted by `t`",
+            layer.id, e.index
+        ))
+    })?;
+    match track {
+        Track::Const(v) => {
+            let [sx, sy] = v.to_vec2();
+            if !sx.is_finite() || !sy.is_finite() {
+                return Err(SceneError::new(format!(
+                    "layer '{}': constant {prop} must be finite",
+                    layer.id
+                )));
+            }
+        }
+        Track::Keyframes(kf) => {
+            for (idx, item) in kf.iter().enumerate() {
+                let [sx, sy] = item.v.to_vec2();
+                if !sx.is_finite() || !sy.is_finite() {
+                    return Err(SceneError::new(format!(
+                        "layer '{}': keyframe #{idx} {prop} value must be finite",
+                        layer.id
+                    )));
+                }
+                validate_easing(layer, prop, idx, item.easing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_easing(
     layer: &Layer,
     prop: &str,
     idx: usize,
     easing: Easing,
 ) -> Result<(), SceneError> {
-    match easing {
-        Easing::CubicBezier { x1, y1, x2, y2 } => {
-            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
-                return Err(SceneError::new(format!(
-                    "layer '{}': keyframe #{idx} {prop} cubic_bezier control points must be finite",
-                    layer.id
-                )));
-            }
-            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
-                return Err(SceneError::new(format!(
-                    "layer '{}': keyframe #{idx} {prop} cubic_bezier x1 ({x1}) and x2 ({x2}) must be in 0.0..=1.0",
-                    layer.id
-                )));
-            }
-        }
-        Easing::Spring { stiffness, damping } => {
-            if !stiffness.is_finite() || stiffness <= 0.0 {
-                return Err(SceneError::new(format!(
-                    "layer '{}': keyframe #{idx} {prop} spring stiffness must be > 0, got {stiffness}",
-                    layer.id
-                )));
-            }
-            if !damping.is_finite() || damping < 0.0 {
-                return Err(SceneError::new(format!(
-                    "layer '{}': keyframe #{idx} {prop} spring damping must be >= 0, got {damping}",
-                    layer.id
-                )));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    validate_easing_ctx(&format!("layer '{}'", layer.id), prop, idx, easing)
 }
 
 fn validate_track_f32(layer: &Layer, prop: &str, track: &Track<f32>) -> Result<(), SceneError> {
@@ -847,7 +1589,30 @@ fn validate_track_vec2(
     Ok(())
 }
 
-fn validate_layer(layer: &Layer) -> Result<(), SceneError> {
+fn validate_transition(
+    layer: &Layer,
+    field: &str,
+    tr: &scene_core::Transition,
+) -> Result<(), SceneError> {
+    if !tr.duration.is_finite() || tr.duration <= 0.0 {
+        return Err(SceneError::new(format!(
+            "layer '{}': {field}.duration must be > 0 seconds, got {}",
+            layer.id, tr.duration
+        )));
+    }
+    validate_easing(layer, field, 0, tr.easing)?;
+    if let Some(d) = tr.distance {
+        if !d.is_finite() || d < 0.0 {
+            return Err(SceneError::new(format!(
+                "layer '{}': {field}.distance must be >= 0 pixels, got {d}",
+                layer.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_layer(layer: &Layer, audio_count: usize) -> Result<(), SceneError> {
     if let Some(s) = layer.start {
         if !s.is_finite() || s < 0.0 {
             return Err(SceneError::new(format!(
@@ -872,9 +1637,57 @@ fn validate_layer(layer: &Layer) -> Result<(), SceneError> {
             }
         }
     }
+    if let Some(tr) = &layer.transition_in {
+        validate_transition(layer, "transition_in", tr)?;
+    }
+    if let Some(tr) = &layer.transition_out {
+        validate_transition(layer, "transition_out", tr)?;
+    }
+    for (idx, b) in layer.audio_reactive.iter().enumerate() {
+        if let Some(ti) = b.track {
+            if ti >= audio_count {
+                return Err(SceneError::new(format!(
+                    "layer '{}': audio_reactive[{idx}].track ({ti}) is out of range (scene has {audio_count} audio track(s))",
+                    layer.id
+                )));
+            }
+        }
+        if !b.gain.is_finite() || !b.offset.is_finite() {
+            return Err(SceneError::new(format!(
+                "layer '{}': audio_reactive[{idx}] gain and offset must be finite",
+                layer.id
+            )));
+        }
+        if !b.smoothing.is_finite() || b.smoothing <= 0.0 {
+            return Err(SceneError::new(format!(
+                "layer '{}': audio_reactive[{idx}].smoothing must be > 0 seconds, got {}",
+                layer.id, b.smoothing
+            )));
+        }
+        if b.mode == scene_core::AudioReactiveMode::Band
+            && (!b.min_hz.is_finite()
+                || !b.max_hz.is_finite()
+                || b.min_hz <= 0.0
+                || b.max_hz <= b.min_hz)
+        {
+            return Err(SceneError::new(format!(
+                "layer '{}': audio_reactive[{idx}] band requires 0 < min_hz ({}) < max_hz ({})",
+                layer.id, b.min_hz, b.max_hz
+            )));
+        }
+        if let (Some(mn), Some(mx)) = (b.min, b.max) {
+            if !mn.is_finite() || !mx.is_finite() || mn > mx {
+                return Err(SceneError::new(format!(
+                    "layer '{}': audio_reactive[{idx}] min ({mn}) must be <= max ({mx})",
+                    layer.id
+                )));
+            }
+        }
+    }
     validate_track_vec2(layer, "position", &layer.position)?;
+    validate_track_vec2(layer, "anchor", &layer.anchor)?;
     validate_track_f32(layer, "rotation", &layer.rotation)?;
-    validate_track_f32(layer, "scale", &layer.scale)?;
+    validate_track_scale(layer, "scale", &layer.scale)?;
     validate_track_f32(layer, "opacity", &layer.opacity)?;
     Ok(())
 }
@@ -1126,6 +1939,280 @@ mod tests {
                 && s.contains("particle")
                 && s.contains("group")
                 && s.contains("AudioTrack")
+                && s.contains("StrokeStyle")
+                && s.contains("GradientSpec")
+                && s.contains("ClipShape")
+                && s.contains("BlendMode")
+                && s.contains("trim_start")
+                && s.contains("TextSpan")
+                && s.contains("RevealMode")
+                && s.contains("TextBackground")
+                && s.contains("GroupLayout")
         );
+    }
+
+    #[test]
+    fn parses_phase_4b_rich_spans_reveal_and_text_background() {
+        let json = r##"{
+            "width": 640, "height": 360, "fps": 30, "duration": 2.0,
+            "layers": [
+                {
+                    "id": "subtitle",
+                    "position": [320, 280],
+                    "shape": {
+                        "type": "text",
+                        "font": "a.ttf",
+                        "size": 32,
+                        "align": "center",
+                        "max_width": 500,
+                        "spans": [
+                            { "text": "Motix " },
+                            { "text": "Phase 4-B", "fill": "#38bdf8", "size": 40, "font": "b.ttf" },
+                            { "text": " kinetic text", "font_weight": 700, "letter_spacing": 1.5 }
+                        ],
+                        "reveal": [{ "t": 0, "v": 0.0 }, { "t": 1.5, "v": 1.0 }],
+                        "reveal_mode": "word",
+                        "background": {
+                            "fill": "#0f172acc",
+                            "padding": [20, 12],
+                            "radius": 16,
+                            "stroke": { "color": "#38bdf8", "width": 2 }
+                        }
+                    }
+                }
+            ]
+        }"##;
+        let scene = parse_scene(json).unwrap();
+        assert_eq!(scene.layers.len(), 1);
+    }
+
+    #[test]
+    fn rejects_conflicting_content_and_spans_and_invalid_reveal_or_background() {
+        let both = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "t", "shape": {
+                "type": "text", "font": "a.ttf", "size": 24,
+                "content": "hi", "spans": [{ "text": "there" }]
+            } } ]
+        }"##;
+        assert!(parse_scene(both).unwrap_err().message.contains("not both"));
+
+        let bad_reveal = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "t", "shape": {
+                "type": "text", "font": "a.ttf", "size": 24, "content": "hi", "reveal": 1.5
+            } } ]
+        }"##;
+        assert!(parse_scene(bad_reveal).unwrap_err().message.contains("reveal"));
+
+        let bad_pad = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "t", "shape": {
+                "type": "text", "font": "a.ttf", "size": 24, "content": "hi",
+                "background": { "fill": "#000000", "padding": -4 }
+            } } ]
+        }"##;
+        assert!(parse_scene(bad_pad).unwrap_err().message.contains("padding"));
+    }
+
+    #[test]
+    fn parses_phase_4a_strokes_paths_gradients_pivot_clip_mask_blend() {
+        let json = r##"{
+            "width": 640, "height": 360, "fps": 30, "duration": 2.0,
+            "layers": [
+                {
+                    "id": "grad_rect",
+                    "position": [160, 180],
+                    "pivot": [-40, 0],
+                    "scale": [1.5, 0.75],
+                    "blend_mode": "screen",
+                    "shape": {
+                        "type": "rect",
+                        "width": 120,
+                        "height": 80,
+                        "radius": 10,
+                        "fill": {
+                            "type": "linear",
+                            "start": [-60, 0],
+                            "end": [60, 0],
+                            "stops": [
+                                { "offset": 0.0, "color": "#ff0055" },
+                                { "offset": 1.0, "color": [{ "t": 0, "v": "#00ccff" }, { "t": 2, "v": "#ffd166" }] }
+                            ]
+                        },
+                        "stroke": {
+                            "color": "#ffffff",
+                            "width": 4,
+                            "line_cap": "round",
+                            "dash": [10, 6],
+                            "dash_offset": [{ "t": 0, "v": 0 }, { "t": 2, "v": 32 }]
+                        }
+                    }
+                },
+                {
+                    "id": "ring",
+                    "position": [360, 180],
+                    "shape": {
+                        "type": "circle",
+                        "radius": 50,
+                        "stroke": { "color": "#00ffaa", "width": 8, "line_cap": "round" },
+                        "trim_start": 0.0,
+                        "trim_end": [{ "t": 0, "v": 0.1 }, { "t": 1.5, "v": 0.85 }]
+                    }
+                },
+                {
+                    "id": "arrow",
+                    "position": [500, 180],
+                    "shape": {
+                        "type": "path",
+                        "d": "M -40 20 Q 0 -40 40 20",
+                        "stroke": { "color": "#ffd166", "width": 5, "line_cap": "square" },
+                        "trim_end": 0.75
+                    }
+                },
+                {
+                    "id": "clipped_group",
+                    "position": [320, 180],
+                    "blend_mode": "overlay",
+                    "shape": {
+                        "type": "group",
+                        "clip": { "type": "circle", "radius": 80, "position": [0, 0] },
+                        "mask": {
+                            "id": "soft_mask",
+                            "shape": {
+                                "type": "circle",
+                                "radius": 80,
+                                "fill": {
+                                    "type": "radial",
+                                    "center": [0, 0],
+                                    "radius": 80,
+                                    "stops": [
+                                        { "offset": 0.0, "color": "#ffffff" },
+                                        { "offset": 1.0, "color": "#000000" }
+                                    ]
+                                }
+                            }
+                        },
+                        "children": [
+                            { "id": "inner", "shape": { "type": "rect", "width": 200, "height": 200, "fill": "#4cc9f0" } }
+                        ]
+                    }
+                }
+            ]
+        }"##;
+        let scene = parse_scene(json).unwrap();
+        assert_eq!(scene.layers.len(), 4);
+    }
+
+    #[test]
+    fn rejects_invalid_svg_path_missing_fill_stroke_bad_gradient_and_trim() {
+        let bad_svg = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "p", "shape": { "type": "path", "d": "NOT_A_PATH", "stroke": { "color": "#fff" } } } ]
+        }"##;
+        assert!(parse_scene(bad_svg).unwrap_err().message.contains("invalid SVG path"));
+
+        let no_paint = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "r", "shape": { "type": "rect", "width": 40, "height": 40 } } ]
+        }"##;
+        assert!(parse_scene(no_paint).unwrap_err().message.contains("fill"));
+
+        let one_stop = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "g", "shape": {
+                "type": "circle", "radius": 20,
+                "fill": { "type": "radial", "radius": 20, "stops": [ { "offset": 0.0, "color": "#fff" } ] }
+            } } ]
+        }"##;
+        assert!(parse_scene(one_stop).unwrap_err().message.contains("at least 2"));
+
+        let bad_trim = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "t", "shape": { "type": "circle", "radius": 20, "stroke": { "color": "#fff" }, "trim_end": 1.5 } } ]
+        }"##;
+        assert!(parse_scene(bad_trim).unwrap_err().message.contains("trim_end"));
+
+        let bad_clip_key = r##"{
+            "width": 320, "height": 180, "fps": 30, "duration": 1.0,
+            "layers": [ { "id": "c", "shape": { "type": "group", "clip": { "type": "circle", "radius": 20, "bogus": 1 }, "children": [] } } ]
+        }"##;
+        assert!(parse_scene(bad_clip_key).unwrap_err().message.contains("'bogus'"));
+    }
+
+    #[test]
+    fn parses_phase_4d_svg_lottie_video_and_transparent_background() {
+        let json = r##"{
+            "width": 640, "height": 360, "fps": 30, "duration": 2.0,
+            "background": "transparent",
+            "layers": [
+                { "id": "logo", "shape": { "type": "svg", "src": "a.svg", "width": 120 } },
+                { "id": "anim", "shape": { "type": "lottie", "src": "a.json", "speed": 1.5, "loop_playback": true, "time_offset": 0.2 } },
+                { "id": "clip", "shape": { "type": "video", "src": "v.mp4", "width": 320, "height": 180, "radius": 8, "trim_start": 1.0, "speed": 1.0 } }
+            ]
+        }"##;
+        let scene = parse_scene(json).unwrap();
+        assert_eq!(scene.layers.len(), 3);
+
+        let bad_speed = json.replace("\"speed\": 1.5", "\"speed\": 0");
+        assert!(parse_scene(&bad_speed).unwrap_err().message.contains("speed"));
+    }
+
+    #[test]
+    fn parses_phase_4e_camera_transitions_audio_reactive_and_v2_effects() {
+        let json = r##"{
+            "width": 640, "height": 360, "fps": 30, "duration": 3.0,
+            "camera": {
+                "position": [ { "t": 0.0, "v": [0, 0] }, { "t": 2.0, "v": [80, -20] } ],
+                "zoom": [ { "t": 0.0, "v": 1.0 }, { "t": 2.0, "v": 1.3 } ],
+                "rotation": 3.0
+            },
+            "audio": [
+                { "src": "beat.wav", "start": 0.0, "volume": 1.0 }
+            ],
+            "layers": [
+                {
+                    "id": "hero",
+                    "position": [320, 180],
+                    "transition_in": { "kind": "wipe_right", "duration": 0.5, "easing": "ease_out" },
+                    "transition_out": { "kind": "fade", "duration": 0.4 },
+                    "audio_reactive": [
+                        { "target": "scale", "mode": "bass", "track": 0, "gain": 0.4, "min": 0.8, "max": 1.8 }
+                    ],
+                    "effects": [
+                        { "type": "glow", "radius": 14, "intensity": 1.0, "color": "#00f5d4", "color_outer": "#ff2e93" },
+                        { "type": "motion_blur", "angle": 0, "distance": 16 }
+                    ],
+                    "shape": { "type": "rect", "width": 160, "height": 80, "fill": "#ffffff" }
+                },
+                {
+                    "id": "hud",
+                    "fixed": true,
+                    "position": [60, 30],
+                    "shape": { "type": "circle", "radius": 12, "fill": "#ffd166" }
+                },
+                {
+                    "id": "swirl",
+                    "position": [320, 180],
+                    "shape": { "type": "particle", "rate": 40, "life": 1.0, "turbulence": 24.0, "turbulence_freq": 2.0 }
+                }
+            ]
+        }"##;
+        let scene = parse_scene(json).unwrap();
+        assert!(scene.camera.is_some());
+        assert_eq!(scene.layers.len(), 3);
+        assert!(scene.layers[1].fixed);
+
+        let bad_zoom = json.replace("\"v\": 1.3", "\"v\": 0.0");
+        assert!(parse_scene(&bad_zoom).unwrap_err().message.contains("camera.zoom"));
+
+        let bad_track = json.replace("\"track\": 0", "\"track\": 2");
+        assert!(parse_scene(&bad_track).unwrap_err().message.contains("audio_reactive"));
+
+        let bad_cam_bezier = json.replace(
+            "\"v\": [80, -20]",
+            "\"v\": [80, -20], \"easing\": { \"cubic_bezier\": { \"x1\": 1.5, \"y1\": 0.0, \"x2\": 0.5, \"y2\": 1.0 } }",
+        );
+        assert!(parse_scene(&bad_cam_bezier).unwrap_err().message.contains("scene.camera"));
     }
 }

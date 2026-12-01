@@ -1,0 +1,135 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 2.0,
+  "background": "#0b1020",
+  "layers": [
+    {
+      "id": "dashboard_col",
+      "position": [640, 360],
+      "shape": {
+        "type": "group",
+        "layout": {
+          "direction": "column",
+          "gap": 36,
+          "padding": [24, 24],
+          "align": "center"
+        },
+        "children": [
+          {
+            "id": "header_pill",
+            "shape": {
+              "type": "text",
+              "content": "MOTIX PHASE 4-C  •  AUTO-LAYOUT & STORYBOARD",
+              "font": "assets/DejaVuSans-Bold.ttf",
+              "size": 26,
+              "align": "center",
+              "fill": "#38bdf8",
+              "background": {
+                "fill": "#0f172a",
+                "padding": [28, 14],
+                "radius": 24,
+                "stroke": { "color": "#38bdf888", "width": 2 }
+              }
+            }
+          },
+          {
+            "id": "cards_row",
+            "shape": {
+              "type": "group",
+              "layout": {
+                "direction": "row",
+                "gap": 28,
+                "align": "center"
+              },
+              "children": [
+                {
+                  "id": "card_1",
+                  "scale": [
+                    { "t": 0.0, "v": 0.8 },
+                    { "t": 0.8, "v": 1.0, "easing": "spring" }
+                  ],
+                  "shape": {
+                    "type": "rect",
+                    "width": 280,
+                    "height": 180,
+                    "radius": 20,
+                    "fill": {
+                      "type": "linear",
+                      "start": [-140, -90],
+                      "end": [140, 90],
+                      "stops": [
+                        { "offset": 0.0, "color": "#2563eb" },
+                        { "offset": 1.0, "color": "#06b6d4" }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "id": "card_2",
+                  "scale": [
+                    { "t": 0.2, "v": 0.8 },
+                    { "t": 1.0, "v": 1.0, "easing": "spring" }
+                  ],
+                  "shape": {
+                    "type": "rect",
+                    "width": 280,
+                    "height": 180,
+                    "radius": 20,
+                    "fill": {
+                      "type": "linear",
+                      "start": [-140, -90],
+                      "end": [140, 90],
+                      "stops": [
+                        { "offset": 0.0, "color": "#7c3aed" },
+                        { "offset": 1.0, "color": "#ec4899" }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "id": "card_3",
+                  "scale": [
+                    { "t": 0.4, "v": 0.8 },
+                    { "t": 1.2, "v": 1.0, "easing": "spring" }
+                  ],
+                  "shape": {
+                    "type": "rect",
+                    "width": 280,
+                    "height": 180,
+                    "radius": 20,
+                    "fill": {
+                      "type": "linear",
+                      "start": [-140, -90],
+                      "end": [140, 90],
+                      "stops": [
+                        { "offset": 0.0, "color": "#059669" },
+                        { "offset": 1.0, "color": "#f59e0b" }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "footer_caption",
+            "shape": {
+              "type": "text",
+              "content": "Zero manual coordinates: nested column + row layout verified via motix inspect.",
+              "font": "assets/DejaVuSans.ttf",
+              "size": 24,
+              "align": "center",
+              "fill": "#cbd5e1",
+              "reveal": [
+                { "t": 0.2, "v": 0.0 },
+                { "t": 1.8, "v": 1.0, "easing": "linear" }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

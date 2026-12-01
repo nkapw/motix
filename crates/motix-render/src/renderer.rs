@@ -4,9 +4,12 @@
 
 use crate::effects::EffectResources;
 use crate::frame::{
-    build_frame_with_cache, encode_layer_draw, to_peniko_color, FrameItem, ImageCache, RenderError,
+    build_frame_with_assets, encode_layer_draw, to_peniko_color, AssetCache, FrameItem,
+    RenderError,
 };
+use crate::hud::encode_hud_pill;
 use motix_text::TextEngine;
+use peniko::kurbo::Rect;
 use scene_core::Scene;
 use std::num::NonZeroUsize;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions};
@@ -22,10 +25,11 @@ pub struct SceneRenderer {
     canvas: [u32; 2],
     canvas_tex: wgpu::Texture,
     canvas_view: wgpu::TextureView,
+    surface_format: Option<wgpu::TextureFormat>,
     blit_pipeline: Option<wgpu::RenderPipeline>,
     blit_bg: Option<wgpu::BindGroup>,
     text_engine: TextEngine,
-    images: ImageCache,
+    assets: AssetCache,
     /// Lazily initialized on the first frame containing active effects.
     effects: Option<EffectResources>,
 }
@@ -88,10 +92,11 @@ impl SceneRenderer {
             canvas: [canvas_w, canvas_h],
             canvas_tex,
             canvas_view,
+            surface_format,
             blit_pipeline,
             blit_bg,
             text_engine: TextEngine::new(),
-            images: ImageCache::new(),
+            assets: AssetCache::new(),
             effects: None,
         })
     }
@@ -108,12 +113,67 @@ impl SceneRenderer {
         self.canvas
     }
 
+    /// Clears cached media assets (images, SVGs, Lotties, videos, audio) — e.g. on hot-reload.
+    pub fn clear_asset_cache(&mut self) {
+        self.assets = AssetCache::new();
+    }
+
+    /// Reallocates internal canvas and effect textures if the logical scene dimensions change.
+    pub fn resize_canvas(&mut self, canvas_w: u32, canvas_h: u32) -> Result<(), RenderError> {
+        if self.canvas == [canvas_w, canvas_h] {
+            return Ok(());
+        }
+        let canvas_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("motix-render.canvas"),
+            size: wgpu::Extent3d {
+                width: canvas_w,
+                height: canvas_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let canvas_view = canvas_tex.create_view(&Default::default());
+        let (blit_pipeline, blit_bg) = match self.surface_format {
+            Some(fmt) => {
+                let (p, bg) = create_blit_pipeline(&self.device, fmt, &canvas_view);
+                (Some(p), Some(bg))
+            }
+            None => (None, None),
+        };
+        self.canvas = [canvas_w, canvas_h];
+        self.canvas_tex = canvas_tex;
+        self.canvas_view = canvas_view;
+        self.blit_pipeline = blit_pipeline;
+        self.blit_bg = blit_bg;
+        // Drop lazily allocated effect textures so they recreate at the new size on demand.
+        self.effects = None;
+        Ok(())
+    }
+
     pub(crate) fn canvas_texture(&self) -> &wgpu::Texture {
         &self.canvas_tex
     }
 
     /// Renders a single frame at timestamp `t` into the internal `Rgba8Unorm` canvas.
     pub fn render_to_canvas(&mut self, scene: &Scene, t: f64) -> Result<[f32; 4], RenderError> {
+        self.render_to_canvas_with_hud(scene, t, None)
+    }
+
+    /// Renders a single frame at timestamp `t` with an optional vector HUD text overlay.
+    pub fn render_to_canvas_with_hud(
+        &mut self,
+        scene: &Scene,
+        t: f64,
+        hud_text: Option<&str>,
+    ) -> Result<[f32; 4], RenderError> {
         let [cw, ch] = self.canvas;
         if scene.width != cw || scene.height != ch {
             return Err(RenderError(format!(
@@ -122,7 +182,7 @@ impl SceneRenderer {
             )));
         }
 
-        let built = build_frame_with_cache(scene, t, &mut self.text_engine, &mut self.images)?;
+        let built = build_frame_with_assets(scene, t, &mut self.text_engine, &mut self.assets)?;
         let bg = built.background;
         let bg_peniko = to_peniko_color(bg);
         let bg_wgpu = wgpu::Color {
@@ -131,6 +191,8 @@ impl SceneRenderer {
             b: bg[2] as f64,
             a: bg[3] as f64,
         };
+
+        let canvas_rect = Rect::new(0.0, 0.0, cw as f64, ch as f64);
 
         let has_effects = built
             .items
@@ -143,9 +205,12 @@ impl SceneRenderer {
             for item in &built.items {
                 if let FrameItem::Run { layers } = item {
                     for l in layers {
-                        encode_layer_draw(&mut self.vello_scene, l);
+                        encode_layer_draw(&mut self.vello_scene, l, canvas_rect);
                     }
                 }
+            }
+            if let Some(hud) = hud_text {
+                encode_hud_pill(&mut self.vello_scene, hud, cw, ch);
             }
             self.vello
                 .render_to_texture(
@@ -185,7 +250,7 @@ impl SceneRenderer {
                 FrameItem::Run { layers } => {
                     self.vello_scene.reset();
                     for l in layers {
-                        encode_layer_draw(&mut self.vello_scene, l);
+                        encode_layer_draw(&mut self.vello_scene, l, canvas_rect);
                     }
                     self.vello
                         .render_to_texture(
@@ -242,7 +307,7 @@ impl SceneRenderer {
 
                     // 1) Render isolated layer via Vello into transparent `effects.layer_view`.
                     self.vello_scene.reset();
-                    encode_layer_draw(&mut self.vello_scene, layer);
+                    encode_layer_draw(&mut self.vello_scene, layer, canvas_rect);
                     self.vello
                         .render_to_texture(
                             &self.device,
@@ -338,6 +403,55 @@ impl SceneRenderer {
                 }
             }
         }
+        if let Some(hud) = hud_text {
+            self.vello_scene.reset();
+            encode_hud_pill(&mut self.vello_scene, hud, cw, ch);
+            self.vello
+                .render_to_texture(
+                    &self.device,
+                    &self.queue,
+                    &self.vello_scene,
+                    &effects.layer_view,
+                    &RenderParams {
+                        base_color: transparent,
+                        width: cw,
+                        height: ch,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .map_err(|e| RenderError(format!("Vello HUD render failed: {e}")))?;
+            let mut encoder = self.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("motix-render.hud.composite"),
+                },
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("motix-render.hud.pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.canvas_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if first_pass {
+                                wgpu::LoadOp::Clear(bg_wgpu)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&effects.composite_run_pipeline);
+                pass.set_bind_group(0, &effects.composite_layer_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+        }
         Ok(bg)
     }
 
@@ -350,7 +464,20 @@ impl SceneRenderer {
         scene: &Scene,
         t: f64,
     ) -> Result<(), RenderError> {
-        let bg = self.render_to_canvas(scene, t)?;
+        self.render_to_surface_with_hud(surface_view, viewport, scene, t, None)
+    }
+
+    /// Renders a frame with an optional HUD timestamp overlay and blits it onto a
+    /// preview window surface using a letterboxed viewport `[x, y, width, height]`.
+    pub fn render_to_surface_with_hud(
+        &mut self,
+        surface_view: &wgpu::TextureView,
+        viewport: [f32; 4],
+        scene: &Scene,
+        t: f64,
+        hud_text: Option<&str>,
+    ) -> Result<(), RenderError> {
+        let bg = self.render_to_canvas_with_hud(scene, t, hud_text)?;
         let (Some(pipeline), Some(bg_bind)) = (&self.blit_pipeline, &self.blit_bg) else {
             return Err(RenderError(
                 "SceneRenderer was created without a surface_format for preview blitting".into(),

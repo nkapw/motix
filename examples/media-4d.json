@@ -1,0 +1,58 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 2.0,
+  "background": "#0b1020",
+  "layers": [
+    {
+      "id": "media_row",
+      "position": [640, 360],
+      "shape": {
+        "type": "group",
+        "layout": {
+          "direction": "row",
+          "gap": 80,
+          "align": "center"
+        },
+        "children": [
+          {
+            "id": "svg_badge",
+            "shape": {
+              "type": "svg",
+              "src": "assets/badge.svg",
+              "width": 200
+            }
+          },
+          {
+            "id": "lottie_pulse",
+            "shape": {
+              "type": "lottie",
+              "src": "assets/pulse.lottie.json",
+              "width": 220,
+              "speed": 1.0,
+              "loop_playback": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "title",
+      "position": [640, 140],
+      "shape": {
+        "type": "text",
+        "content": "MOTIX PHASE 4-D  •  SVG & LOTTIE",
+        "font": "assets/DejaVuSans-Bold.ttf",
+        "size": 32,
+        "align": "center",
+        "fill": "#ffffff",
+        "background": {
+          "fill": "#1e293b",
+          "padding": [28, 14],
+          "radius": 20
+        }
+      }
+    }
+  ]
+}

@@ -23,6 +23,37 @@ pub enum EncoderMode {
     HardwareWithFallback,
 }
 
+/// Output video container and pixel format (opaque MP4 or alpha-channel WebM/ProRes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    /// Standard opaque H.264 MP4 (`yuv420p` + AAC audio).
+    #[default]
+    Mp4,
+    /// Transparent WebM (`libvpx-vp9` + `yuva420p` + Opus audio).
+    WebmAlpha,
+    /// Transparent Apple ProRes 4444 `.mov` (`prores_ks` + `yuva444p10le` + AAC audio).
+    ProResAlpha,
+}
+
+impl OutputFormat {
+    /// Infers the output format from the file extension (`.webm` -> VP9 alpha,
+    /// `.mov` -> ProRes 4444 alpha, otherwise MP4).
+    pub fn from_path(path: &str, transparent: bool) -> Result<Self, EncodeError> {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".webm") {
+            Ok(OutputFormat::WebmAlpha)
+        } else if lower.ends_with(".mov") {
+            Ok(OutputFormat::ProResAlpha)
+        } else if transparent {
+            Err(EncodeError(
+                "transparent export requires a `.webm` (VP9 alpha) or `.mov` (ProRes 4444 alpha) output path; H.264 `.mp4` does not support an alpha channel".to_string(),
+            ))
+        } else {
+            Ok(OutputFormat::Mp4)
+        }
+    }
+}
+
 /// Encoding error with an actionable diagnostic message.
 #[derive(Debug)]
 pub struct EncodeError(pub String);
@@ -103,21 +134,39 @@ impl Mp4Writer {
         mode: EncoderMode,
         audio_wav: Option<PathBuf>,
     ) -> Result<Self, EncodeError> {
+        Self::create_with_format(path, width, height, fps, mode, OutputFormat::Mp4, audio_wav)
+    }
+
+    /// Opens an `ffmpeg` pipe with the chosen [`EncoderMode`], [`OutputFormat`]
+    /// (opaque MP4 or alpha-channel WebM/ProRes), and optional temporary WAV audio.
+    pub fn create_with_format(
+        path: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        mode: EncoderMode,
+        format: OutputFormat,
+        audio_wav: Option<PathBuf>,
+    ) -> Result<Self, EncodeError> {
         if width == 0 || height == 0 || fps == 0 {
             return Err(EncodeError(format!(
                 "invalid video parameters: {width}x{height} @{fps}fps (must be > 0)"
             )));
         }
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        if format != OutputFormat::ProResAlpha && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
             return Err(EncodeError(format!(
-                "video dimensions {width}x{height} must be even for H.264 yuv420p. \
+                "video dimensions {width}x{height} must be even for yuv420p/yuva420p. \
                  Round width and height to even numbers (e.g. {}x{})",
                 width + (width % 2),
                 height + (height % 2)
             )));
         }
 
-        let codec = select_video_codec(mode)?;
+        let codec: &'static str = match format {
+            OutputFormat::Mp4 => select_video_codec(mode)?,
+            OutputFormat::WebmAlpha => "libvpx-vp9",
+            OutputFormat::ProResAlpha => "prores_ks",
+        };
         let frame_bytes = (width as usize) * (height as usize) * 4;
         let size_arg = format!("{width}x{height}");
         let fps_arg = format!("{fps}");
@@ -143,26 +192,79 @@ impl Mp4Writer {
             args.push(wav.to_string_lossy().into_owned());
         }
 
-        args.extend(["-c:v".into(), codec.into()]);
-        if codec == "libx264" {
-            args.extend(["-preset".into(), "fast".into()]);
-        } else if codec == "h264_videotoolbox" {
-            args.extend(["-b:v".into(), "8M".into()]);
+        match format {
+            OutputFormat::Mp4 => {
+                args.extend(["-c:v".into(), codec.into()]);
+                if codec == "libx264" {
+                    args.extend(["-preset".into(), "fast".into()]);
+                } else if codec == "h264_videotoolbox" {
+                    args.extend(["-b:v".into(), "8M".into()]);
+                }
+                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                if audio_wav.is_some() {
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-shortest".into(),
+                    ]);
+                } else {
+                    args.push("-an".into());
+                }
+                args.extend(["-movflags".into(), "+faststart".into(), path.into()]);
+            }
+            OutputFormat::WebmAlpha => {
+                args.extend([
+                    "-c:v".into(),
+                    "libvpx-vp9".into(),
+                    "-pix_fmt".into(),
+                    "yuva420p".into(),
+                    "-b:v".into(),
+                    "0".into(),
+                    "-crf".into(),
+                    "30".into(),
+                    "-auto-alt-ref".into(),
+                    "0".into(),
+                ]);
+                if audio_wav.is_some() {
+                    args.extend([
+                        "-c:a".into(),
+                        "libopus".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-shortest".into(),
+                    ]);
+                } else {
+                    args.push("-an".into());
+                }
+                args.push(path.into());
+            }
+            OutputFormat::ProResAlpha => {
+                args.extend([
+                    "-c:v".into(),
+                    "prores_ks".into(),
+                    "-profile:v".into(),
+                    "4444".into(),
+                    "-pix_fmt".into(),
+                    "yuva444p10le".into(),
+                    "-alpha_bits".into(),
+                    "16".into(),
+                ]);
+                if audio_wav.is_some() {
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-shortest".into(),
+                    ]);
+                } else {
+                    args.push("-an".into());
+                }
+                args.push(path.into());
+            }
         }
-        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
-
-        if audio_wav.is_some() {
-            args.extend([
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-shortest".into(),
-            ]);
-        } else {
-            args.push("-an".into());
-        }
-        args.extend(["-movflags".into(), "+faststart".into(), path.into()]);
 
         let mut child = Command::new("ffmpeg")
             .args(&args)
@@ -361,6 +463,14 @@ mod tests {
         assert_eq!(select_video_codec(EncoderMode::Software).unwrap(), "libx264");
         let fb = select_video_codec(EncoderMode::HardwareWithFallback).unwrap();
         assert!(!fb.is_empty());
+    }
+
+    #[test]
+    fn output_format_infers_extension_and_rejects_transparent_mp4() {
+        assert_eq!(OutputFormat::from_path("out.mp4", false).unwrap(), OutputFormat::Mp4);
+        assert_eq!(OutputFormat::from_path("out.webm", true).unwrap(), OutputFormat::WebmAlpha);
+        assert_eq!(OutputFormat::from_path("out.mov", true).unwrap(), OutputFormat::ProResAlpha);
+        assert!(OutputFormat::from_path("out.mp4", true).is_err());
     }
 
     #[test]

@@ -77,10 +77,14 @@ struct ComposeParams {
     shadow_flags: vec4<f32>,
     // Straight RGBA shadow color (alpha scales shadow opacity).
     shadow_color: vec4<f32>,
-    // rgb = glow color, w = effective intensity (intensity * hex alpha).
+    // rgb = inner glow color, w = effective intensity (intensity * hex alpha).
     glow: vec4<f32>,
     // x = use primary blurred raster as base (0/1); yzw reserved.
     blur_flags: vec4<f32>,
+    // rgb = outer dual-color glow halo, w = has_outer_glow (0/1).
+    glow_outer: vec4<f32>,
+    // xy = directional motion blur step per tap (px), z = half-taps, w = has_motion_blur (0/1).
+    motion_blur: vec4<f32>,
     // [x0, y0, x1, y1] active canvas region (inclusive-exclusive).
     region: vec4<u32>,
 };
@@ -104,9 +108,26 @@ fn cs_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = vec2<i32>(px_u);
 
-    // 1) Base raster in premultiplied alpha.
+    // 1) Base raster in premultiplied alpha (with optional directional motion blur).
     var base: vec4<f32>;
-    if (comp.blur_flags.x > 0.5) {
+    if (comp.motion_blur.w > 0.5) {
+        let taps = i32(comp.motion_blur.z);
+        let step_v = comp.motion_blur.xy;
+        var acc = vec4<f32>(0.0);
+        let total = f32(taps * 2 + 1);
+        for (var i = -taps; i <= taps; i = i + 1) {
+            let sp = vec2<i32>(round(vec2<f32>(px) + step_v * f32(i)));
+            if (sp.x >= rx0 && sp.x < rx1 && sp.y >= ry0 && sp.y < ry1) {
+                if (comp.blur_flags.x > 0.5) {
+                    acc += textureLoad(blur_base_tex, sp, 0);
+                } else {
+                    let raw = textureLoad(base_tex, sp, 0);
+                    acc += vec4<f32>(raw.rgb * raw.a, raw.a);
+                }
+            }
+        }
+        base = acc / total;
+    } else if (comp.blur_flags.x > 0.5) {
         base = textureLoad(blur_base_tex, px, 0);
     } else {
         let raw = textureLoad(base_tex, px, 0);
@@ -128,11 +149,16 @@ fn cs_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
         a = a + mask * inv_alpha;
     }
 
-    // 3) Glow: additive bloom driven by blurred silhouette alpha (`g.a`) so glow
-    //    color renders accurately regardless of the underlying layer color.
+    // 3) Glow: additive bloom driven by blurred silhouette alpha (`g.a`), with
+    //    optional dual-color gradient from `glow_outer` (halo) to `glow` (core).
     if (comp.shadow_flags.w > 0.5) {
         let g = textureLoad(blur_glow_tex, px, 0);
-        rgb += comp.glow.rgb * comp.glow.w * g.a;
+        var glow_col = comp.glow.rgb;
+        if (comp.glow_outer.w > 0.5) {
+            let mix_t = clamp(g.a * 1.4, 0.0, 1.0);
+            glow_col = mix(comp.glow_outer.rgb, comp.glow.rgb, mix_t);
+        }
+        rgb += glow_col * comp.glow.w * g.a;
     }
 
     textureStore(output_tex, px_u, vec4<f32>(rgb, a));

@@ -13,10 +13,10 @@ const BLUR_SLOT_STRIDE: u64 = 512;
 /// Byte size of `BlurParams`: `dir_k` (16) + `region` (16) + `weights[17]` (272) = 304 bytes.
 const BLUR_PARAMS_BYTES: u64 = 304;
 
-/// Dynamic uniform slot stride for `ComposeParams` (80 bytes aligned to 256 -> 256 bytes).
+/// Dynamic uniform slot stride for `ComposeParams` (112 bytes aligned to 256 -> 256 bytes).
 const COMPOSE_SLOT_STRIDE: u64 = 256;
-/// Byte size of `ComposeParams`: 5 × vec4 = 80 bytes.
-const COMPOSE_PARAMS_BYTES: u64 = 80;
+/// Byte size of `ComposeParams`: 7 × vec4 = 112 bytes.
+const COMPOSE_PARAMS_BYTES: u64 = 112;
 
 /// Precomputes normalized Gaussian kernel weights `weights[0..=k]` packed into `[f32; 68]`.
 pub(crate) fn gaussian_weights(radius: f32) -> (u32, [f32; 68]) {
@@ -471,7 +471,20 @@ impl EffectResources {
             let o = slot * COMPOSE_SLOT_STRIDE as usize;
             let shadow = plan.shadow.as_ref();
             let glow = plan.glow.as_ref();
-            let floats: [[f32; 4]; 4] = [
+            let mb = plan.motion_blur.as_ref();
+            let glow_outer = glow
+                .and_then(|g| g.color_outer)
+                .map(|c| [c[0], c[1], c[2], 1.0])
+                .unwrap_or([0.0; 4]);
+            let motion_blur = mb
+                .map(|m| {
+                    let taps = (m.distance.ceil() as u32).clamp(1, 16);
+                    let (sin, cos) = m.angle_rad.sin_cos();
+                    let step = m.distance / (taps as f32 * 2.0);
+                    [cos * step, sin * step, taps as f32, 1.0]
+                })
+                .unwrap_or([0.0; 4]);
+            let floats: [[f32; 4]; 6] = [
                 [
                     shadow.map(|s| s.offset[0]).unwrap_or(0.0),
                     shadow.map(|s| s.offset[1]).unwrap_or(0.0),
@@ -484,9 +497,11 @@ impl EffectResources {
                 glow.map(|g| [g.color[0], g.color[1], g.color[2], g.intensity])
                     .unwrap_or([0.0; 4]),
                 [if plan.blur.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                glow_outer,
+                motion_blur,
             ];
-            self.compose_data[o..o + 64].copy_from_slice(bytemuck::cast_slice(&floats));
-            self.compose_data[o + 64..o + 80].copy_from_slice(bytemuck::cast_slice(region));
+            self.compose_data[o..o + 96].copy_from_slice(bytemuck::cast_slice(&floats));
+            self.compose_data[o + 96..o + 112].copy_from_slice(bytemuck::cast_slice(region));
             slot += 1;
         }
 

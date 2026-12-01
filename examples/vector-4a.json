@@ -1,0 +1,183 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 3.0,
+  "background": "#0b1020",
+  "layers": [
+    {
+      "id": "backdrop_glow",
+      "position": [640, 360],
+      "shape": {
+        "type": "circle",
+        "radius": 420,
+        "fill": {
+          "type": "radial",
+          "center": [0, 0],
+          "radius": 420,
+          "stops": [
+            { "offset": 0.0, "color": "#1e3a8a88" },
+            { "offset": 1.0, "color": "#0b102000" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "gradient_card",
+      "position": [320, 360],
+      "pivot": [-120, 0],
+      "rotation": [
+        { "t": 0.0, "v": -8 },
+        { "t": 1.5, "v": 0, "easing": "ease_out" },
+        { "t": 3.0, "v": 4, "easing": "ease_in_out" }
+      ],
+      "scale": [
+        { "t": 0.0, "v": [0.85, 1.15] },
+        { "t": 1.0, "v": [1.0, 1.0], "easing": "spring" }
+      ],
+      "shape": {
+        "type": "rect",
+        "width": 280,
+        "height": 180,
+        "radius": 24,
+        "fill": {
+          "type": "linear",
+          "start": [-140, -90],
+          "end": [140, 90],
+          "stops": [
+            {
+              "offset": 0.0,
+              "color": [
+                { "t": 0.0, "v": "#ff006e" },
+                { "t": 3.0, "v": "#3a86ff", "easing": "ease_in_out" }
+              ]
+            },
+            { "offset": 1.0, "color": "#8338ec" }
+          ]
+        },
+        "stroke": {
+          "color": "#ffffffcc",
+          "width": 4,
+          "line_cap": "round",
+          "dash": [14, 10],
+          "dash_offset": [
+            { "t": 0.0, "v": 0 },
+            { "t": 3.0, "v": 96, "easing": "linear" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "progress_ring",
+      "position": [640, 360],
+      "rotation": -90,
+      "shape": {
+        "type": "circle",
+        "radius": 96,
+        "stroke": {
+          "color": [
+            { "t": 0.0, "v": "#38bdf8" },
+            { "t": 2.5, "v": "#34d399", "easing": "ease_in_out" }
+          ],
+          "width": 14,
+          "line_cap": "round"
+        },
+        "trim_start": 0.0,
+        "trim_end": [
+          { "t": 0.0, "v": 0.05 },
+          { "t": 2.4, "v": 0.92, "easing": "ease_in_out" }
+        ]
+      }
+    },
+    {
+      "id": "self_drawing_wave",
+      "position": [960, 360],
+      "shape": {
+        "type": "path",
+        "d": "M -130 40 C -65 -80, 65 80, 130 -40",
+        "stroke": {
+          "color": "#ffd166",
+          "width": 10,
+          "line_cap": "round"
+        },
+        "trim_start": 0.0,
+        "trim_end": [
+          { "t": 0.2, "v": 0.0 },
+          { "t": 2.2, "v": 1.0, "easing": "ease_in_out" }
+        ]
+      }
+    },
+    {
+      "id": "blend_orbs_group",
+      "position": [960, 560],
+      "shape": {
+        "type": "group",
+        "clip": { "type": "rect", "width": 260, "height": 120, "radius": 24 },
+        "children": [
+          {
+            "id": "orb_a",
+            "position": [-40, 0],
+            "blend_mode": "screen",
+            "shape": { "type": "circle", "radius": 52, "fill": "#ff4d6d" }
+          },
+          {
+            "id": "orb_b",
+            "position": [40, 0],
+            "blend_mode": "add",
+            "shape": { "type": "circle", "radius": 52, "fill": "#00b4d8" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "masked_badge",
+      "position": [320, 560],
+      "shape": {
+        "type": "group",
+        "mask": {
+          "id": "badge_mask",
+          "shape": {
+            "type": "circle",
+            "radius": 64,
+            "fill": {
+              "type": "radial",
+              "center": [0, 0],
+              "radius": 64,
+              "stops": [
+                { "offset": 0.5, "color": "#ffffff" },
+                { "offset": 1.0, "color": "#000000" }
+              ]
+            }
+          }
+        },
+        "children": [
+          {
+            "id": "badge_fill",
+            "shape": { "type": "rect", "width": 160, "height": 160, "fill": "#f72585" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "headline",
+      "position": [640, 120],
+      "shape": {
+        "type": "text",
+        "content": "MOTIX PHASE 4-A",
+        "font": "assets/DejaVuSans-Bold.ttf",
+        "size": 52,
+        "align": "center",
+        "fill": {
+          "type": "linear",
+          "start": [-240, 0],
+          "end": [240, 0],
+          "stops": [
+            { "offset": 0.0, "color": "#ffffff" },
+            { "offset": 0.5, "color": "#38bdf8" },
+            { "offset": 1.0, "color": "#ffd166" }
+          ]
+        }
+      }
+    }
+  ]
+}

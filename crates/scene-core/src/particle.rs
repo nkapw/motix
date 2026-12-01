@@ -38,6 +38,10 @@ pub struct ParticleSpec {
     pub softness: f32,
     /// Deterministic hash seed for pattern variation.
     pub seed: u32,
+    /// Closed-form curl/turbulence displacement amplitude in pixels (`0` = disabled).
+    pub turbulence: f32,
+    /// Turbulence oscillation frequency in Hz.
+    pub turbulence_freq: f32,
 }
 
 /// A live particle sampled at time `t`.
@@ -109,9 +113,22 @@ where
         let speed = spec.speed_min + (spec.speed_max - spec.speed_min) * r_speed;
         let (sin, cos) = angle.sin_cos();
         let ag = age as f32;
+        let (turb_x, turb_y) = if spec.turbulence > 0.0 {
+            let r_tx = unit_float(hash_pair(seed ^ 0x517c_c1b7_2722_0a95, i)) * std::f32::consts::TAU;
+            let r_ty = unit_float(hash_pair(seed ^ 0x94d0_49bb_1331_11eb, i)) * std::f32::consts::TAU;
+            let w = std::f32::consts::TAU * spec.turbulence_freq.max(0.01);
+            // Ramp turbulence smoothly from 0 at birth so emitter origin stays exact.
+            let amp = spec.turbulence * u.sqrt();
+            (
+                amp * ((w * ag + r_tx).sin() + 0.5 * (w * 1.73 * ag + r_ty).cos()),
+                amp * ((w * ag + r_ty).cos() - 0.5 * (w * 1.37 * ag + r_tx).sin()),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let pos = [
-            origin[0] + cos * speed * ag + 0.5 * spec.gravity[0] * ag * ag,
-            origin[1] + sin * speed * ag + 0.5 * spec.gravity[1] * ag * ag,
+            origin[0] + cos * speed * ag + 0.5 * spec.gravity[0] * ag * ag + turb_x,
+            origin[1] + sin * speed * ag + 0.5 * spec.gravity[1] * ag * ag + turb_y,
         ];
         let size = spec.size_start + (spec.size_end - spec.size_start) * u;
         let alpha_anim = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0) * (0.85 + 0.15 * r_phase);
@@ -154,6 +171,8 @@ mod tests {
             color_end: [1.0, 0.3, 0.3, 1.0],
             softness: 0.5,
             seed: 7,
+            turbulence: 0.0,
+            turbulence_freq: 1.5,
         }
     }
 

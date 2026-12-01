@@ -1,0 +1,100 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 3.0,
+  "background": "#0b1020",
+  "layers": [
+    {
+      "id": "badge_pill",
+      "position": [640, 140],
+      "shape": {
+        "type": "text",
+        "content": "PHASE 4-B  •  KINETIC TYPOGRAPHY",
+        "font": "assets/DejaVuSans-Bold.ttf",
+        "size": 24,
+        "align": "center",
+        "letter_spacing": 2.0,
+        "fill": "#38bdf8",
+        "background": {
+          "fill": "#0f172aee",
+          "padding": [28, 14],
+          "radius": 24,
+          "stroke": {
+            "color": "#38bdf888",
+            "width": 2
+          }
+        }
+      }
+    },
+    {
+      "id": "rich_headline",
+      "position": [640, 320],
+      "shape": {
+        "type": "text",
+        "font": "assets/DejaVuSans.ttf",
+        "size": 58,
+        "align": "center",
+        "max_width": 980,
+        "line_height": 1.25,
+        "spans": [
+          { "text": "Build " },
+          {
+            "text": "expressive ",
+            "font": "assets/DejaVuSans-Bold.ttf",
+            "fill": {
+              "type": "linear",
+              "start": [-120, 0],
+              "end": [120, 0],
+              "stops": [
+                { "offset": 0.0, "color": "#38bdf8" },
+                { "offset": 1.0, "color": "#a855f7" }
+              ]
+            }
+          },
+          { "text": "native\n" },
+          { "text": "motion " },
+          {
+            "text": "typography",
+            "font": "assets/DejaVuSans-Bold.ttf",
+            "size": 64,
+            "fill": "#ffd166"
+          },
+          { "text": " in Rust." }
+        ],
+        "reveal": [
+          { "t": 0.0, "v": 0.0 },
+          { "t": 2.2, "v": 1.0, "easing": "ease_out" }
+        ],
+        "reveal_mode": "word"
+      }
+    },
+    {
+      "id": "typewriter_subtitle",
+      "position": [640, 560],
+      "shape": {
+        "type": "text",
+        "content": "Parley-native rich spans, zero-jitter typewriter reveal, and auto-sized pill backgrounds.",
+        "font": "assets/DejaVuSans.ttf",
+        "size": 26,
+        "align": "center",
+        "max_width": 900,
+        "fill": "#e2e8f0",
+        "reveal": [
+          { "t": 0.4, "v": 0.0 },
+          { "t": 2.6, "v": 1.0, "easing": "linear" }
+        ],
+        "reveal_mode": "char",
+        "background": {
+          "fill": "#1e293bdd",
+          "padding": [28, 16],
+          "radius": 14,
+          "stroke": {
+            "color": "#475569",
+            "width": 1.5
+          }
+        }
+      }
+    }
+  ]
+}

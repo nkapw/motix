@@ -22,10 +22,13 @@ schemars = "1"
 thiserror = "2"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
-# Aligned with the Linebender ecosystem (vello 0.12 uses wgpu 30 + peniko 0.6).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+usvg = { version = "0.45", default-features = false }
+# Aligned with the Linebender ecosystem (vello 0.12 uses wgpu 30 + peniko 0.6 + kurbo 0.13).
 wgpu = "30.0.0"
 vello = "0.12"
 peniko = "0.6"
+kurbo = "0.13"
 winit = "0.30"
 pollster = "0.4"
 

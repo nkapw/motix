@@ -1,10 +1,14 @@
 //! Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0) exposing
-//! `schema`, `validate`, `frame`, and `render` tools for AI agents.
+//! `schema`, `validate`, `inspect`, `frame`, `storyboard`, and `render` tools for AI agents.
 //!
 //! Invoked via `motix mcp`. Each line on stdin is a single JSON-RPC message;
 //! responses are emitted as single-line JSON on stdout.
 
-use crate::{cmd_frame_scene, cmd_render_scene, format_validation, load_scene};
+use crate::storyboard::{even_timestamps, render_storyboard, StoryboardOptions};
+use crate::{
+    cmd_frame_scene, cmd_inspect_scene, cmd_render_scene, format_validation, load_scene,
+    RenderOptions,
+};
 use motix_encode::EncoderMode;
 use scene_core::Scene;
 use serde_json::{json, Value};
@@ -112,6 +116,18 @@ fn list_tools() -> Value {
             }
         },
         {
+            "name": "inspect",
+            "description": "Evaluate layer bounding boxes (including wrapped Parley text and auto-layout groups), detect out-of-canvas layers, and report pairwise overlaps purely on the CPU (no GPU required).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene_path": { "type": "string", "description": "Path to a scene JSON file on disk." },
+                    "scene_json": { "type": "string", "description": "Inline scene JSON string." },
+                    "t": { "type": "number", "description": "Timestamp in seconds (default: 0.0)." }
+                }
+            }
+        },
+        {
             "name": "frame",
             "description": "Render a single frame at timestamp `t` (seconds) to a compressed PNG for visual inspection.",
             "inputSchema": {
@@ -126,19 +142,43 @@ fn list_tools() -> Value {
             }
         },
         {
-            "name": "render",
-            "description": "Render an entire scene to an MP4 video (H.264 + AAC audio if present).",
+            "name": "storyboard",
+            "description": "Render multiple timestamps into a single labeled contact sheet PNG grid for fast multimodal LLM verification.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scene_path": { "type": "string", "description": "Path to a scene JSON file on disk." },
                     "scene_json": { "type": "string", "description": "Inline scene JSON string." },
-                    "out_path": { "type": "string", "description": "Output MP4 file path." },
+                    "out_path": { "type": "string", "description": "Output PNG file path." },
+                    "frames": { "type": "integer", "description": "Number of evenly spaced frames to sample (default: 6; ignored when `times` is provided)." },
+                    "times": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "description": "Explicit list of timestamps in seconds."
+                    },
+                    "cols": { "type": "integer", "description": "Grid column count (default: 3)." },
+                    "thumb_width": { "type": "integer", "description": "Thumbnail width in pixels (default: 480)." }
+                },
+                "required": ["out_path"]
+            }
+        },
+        {
+            "name": "render",
+            "description": "Render a scene (or time range) to MP4 (H.264), WebM with alpha (`.webm`), or ProRes 4444 with alpha (`.mov`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene_path": { "type": "string", "description": "Path to a scene JSON file on disk." },
+                    "scene_json": { "type": "string", "description": "Inline scene JSON string." },
+                    "out_path": { "type": "string", "description": "Output video file path (.mp4, .webm, or .mov)." },
                     "encoder": {
                         "type": "string",
                         "enum": ["auto", "hw", "sw"],
-                        "description": "Encoder mode: auto (default), hw (VideoToolbox/NVENC/VAAPI with sw fallback), or sw (libx264)."
-                    }
+                        "description": "Encoder mode for MP4: auto, hw, or sw (libx264)."
+                    },
+                    "start": { "type": "number", "description": "Optional partial render start time in seconds." },
+                    "end": { "type": "number", "description": "Optional partial render end time in seconds." },
+                    "transparent": { "type": "boolean", "description": "Render with transparent alpha background (requires .webm or .mov)." }
                 },
                 "required": ["out_path"]
             }
@@ -156,6 +196,11 @@ fn call_tool(params: &Value) -> Value {
     let res: Result<String, String> = match name {
         "schema" => Ok(scene_json::json_schema()),
         "validate" => extract_scene(&args).map(|s| format_validation(&s)),
+        "inspect" => (|| {
+            let scene = extract_scene(&args)?;
+            let t = args.get("t").and_then(Value::as_f64).unwrap_or(0.0);
+            cmd_inspect_scene(&scene, t)
+        })(),
         "frame" => (|| {
             let scene = extract_scene(&args)?;
             let t = args
@@ -167,6 +212,30 @@ fn call_tool(params: &Value) -> Value {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "required argument `out_path` must be a string".to_string())?;
             cmd_frame_scene(&scene, t, out_path)
+        })(),
+        "storyboard" => (|| {
+            let scene = extract_scene(&args)?;
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "required argument `out_path` must be a string".to_string())?;
+            let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(3) as u32;
+            let thumb_width =
+                args.get("thumb_width").and_then(Value::as_u64).unwrap_or(480) as u32;
+            let times = if let Some(arr) = args.get("times").and_then(Value::as_array) {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let t = item
+                        .as_f64()
+                        .ok_or_else(|| "`times` entries must be numbers".to_string())?;
+                    out.push(t);
+                }
+                out
+            } else {
+                let frames = args.get("frames").and_then(Value::as_u64).unwrap_or(6) as usize;
+                even_timestamps(scene.duration, frames)
+            };
+            render_storyboard(&scene, &StoryboardOptions { times, cols, thumb_width }, out_path)
         })(),
         "render" => (|| {
             let scene = extract_scene(&args)?;
@@ -183,10 +252,17 @@ fn call_tool(params: &Value) -> Value {
                     ));
                 }
             };
-            cmd_render_scene(&scene, out_path, enc)
+            let start = args.get("start").and_then(Value::as_f64);
+            let end = args.get("end").and_then(Value::as_f64);
+            let transparent = args.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+            cmd_render_scene(
+                &scene,
+                out_path,
+                RenderOptions { encoder: enc, start, end, transparent },
+            )
         })(),
         other => Err(format!(
-            "unknown tool '{other}'; available tools: schema, validate, frame, render"
+            "unknown tool '{other}'; available tools: schema, validate, inspect, frame, storyboard, render"
         )),
     };
 
@@ -231,7 +307,24 @@ mod tests {
         let list = process_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["schema", "validate", "frame", "render"]);
+        assert_eq!(
+            names,
+            vec!["schema", "validate", "inspect", "frame", "storyboard", "render"]
+        );
+    }
+
+    #[test]
+    fn mcp_inspect_tool_reports_bounds_and_overlaps() {
+        let req = r##"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","arguments":{"t":0.0,"scene_json":"{\"width\":320,\"height\":180,\"fps\":30,\"duration\":1.0,\"layers\":[{\"id\":\"a\",\"position\":[100,90],\"shape\":{\"type\":\"rect\",\"width\":80,\"height\":40,\"fill\":\"#ff0000\"}},{\"id\":\"b\",\"position\":[120,90],\"shape\":{\"type\":\"rect\",\"width\":80,\"height\":40,\"fill\":\"#00ff00\"}},{\"id\":\"off\",\"position\":[500,90],\"shape\":{\"type\":\"circle\",\"radius\":10,\"fill\":\"#0000ff\"}}]}"}}}"##;
+        let resp = process_message(req).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let report: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["active_layers"].as_array().unwrap().len(), 3);
+        assert_eq!(report["out_of_canvas_ids"], json!(["off"]));
+        assert_eq!(report["overlaps"].as_array().unwrap().len(), 1);
+        assert_eq!(report["overlaps"][0]["a"], "a");
+        assert_eq!(report["overlaps"][0]["b"], "b");
     }
 
     #[test]

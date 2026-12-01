@@ -7,12 +7,16 @@ license.workspace = true
 [dependencies]
 scene-core = { workspace = true }
 motix-text = { workspace = true }
+serde = { workspace = true }
 vello = { workspace = true }
 peniko = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }
 png = { workspace = true }
+image = { workspace = true }
+usvg = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 scene-json = { workspace = true }

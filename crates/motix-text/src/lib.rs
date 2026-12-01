@@ -17,7 +17,7 @@ use parley::{
     FontWeight, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
 };
 use peniko::{Blob, FontData};
-use scene_core::{TextAlign, TextDirection};
+use scene_core::{RevealMode, TextAlign, TextDirection};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,11 +39,28 @@ pub struct TextMetrics {
     pub scale: f32,
 }
 
+/// Inline style override for a single span inside [`TextSpec`].
+pub struct TextSpanSpec<'a> {
+    pub text: &'a str,
+    /// Optional resolved font file path override.
+    pub font: Option<&'a str>,
+    /// Optional font size override in pixels.
+    pub size: Option<f32>,
+    /// Optional font weight axis override (`1..=1000`).
+    pub font_weight: Option<f32>,
+    /// Optional letter spacing override in pixels.
+    pub letter_spacing: Option<f32>,
+    /// Optional brush index (`>= 1`) mapping to a span-specific fill override.
+    pub brush_index: Option<usize>,
+}
+
 /// Text layout specification mirroring the `"type": "text"` scene schema.
 pub struct TextSpec<'a> {
     /// Resolved path to the primary `.ttf`/`.otf` font file.
     pub font: &'a str,
     pub content: &'a str,
+    /// Optional rich text spans; when non-empty, `content` is ignored.
+    pub spans: &'a [TextSpanSpec<'a>],
     /// Font em size in pixels.
     pub size: f32,
     pub align: TextAlign,
@@ -59,6 +76,10 @@ pub struct TextSpec<'a> {
     pub font_weight: Option<f32>,
     /// Ordered fallback font paths consulted when glyphs are missing in `font`.
     pub fallback_fonts: &'a [String],
+    /// Progressive reveal fraction in `0.0..=1.0` (`1.0` = fully visible).
+    pub reveal: f32,
+    /// Unit of progressive reveal (`char` or `word`).
+    pub reveal_mode: RevealMode,
 }
 
 /// A positioned glyph in text-local coordinates (origin = baseline of line 0).
@@ -69,12 +90,14 @@ pub struct PositionedGlyph {
     pub y: f32,
 }
 
-/// A run of glyphs sharing the same font and size, ready for `vello::Scene::draw_glyphs`.
+/// A run of glyphs sharing the same font, size, and brush index, ready for `vello::Scene::draw_glyphs`.
 #[derive(Debug, Clone)]
 pub struct TextRun {
     pub font: FontData,
     pub font_size: f32,
     pub normalized_coords: Vec<i16>,
+    /// `0` selects the block's default `fill`; `1..=N` selects a span-specific fill override.
+    pub brush_index: usize,
     pub glyphs: Vec<PositionedGlyph>,
 }
 
@@ -176,6 +199,68 @@ struct RegisteredFont {
     family: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextBrush {
+    fill_index: usize,
+    visible: bool,
+}
+
+impl Default for TextBrush {
+    fn default() -> Self {
+        Self { fill_index: 0, visible: true }
+    }
+}
+
+/// Computes the UTF-8 byte cutoff into `text` for a progressive reveal fraction in `0.0..=1.0`.
+pub fn reveal_byte_cutoff(text: &str, reveal: f32, mode: RevealMode) -> usize {
+    let r = reveal.clamp(0.0, 1.0);
+    if r >= 1.0 {
+        return text.len();
+    }
+    if r <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    match mode {
+        RevealMode::Char => {
+            let total = text.chars().count();
+            let visible = ((total as f32) * r).floor() as usize;
+            if visible == 0 {
+                return 0;
+            }
+            if visible >= total {
+                return text.len();
+            }
+            text.char_indices()
+                .nth(visible)
+                .map_or(text.len(), |(idx, _)| idx)
+        }
+        RevealMode::Word => {
+            let mut word_ends: Vec<usize> = Vec::new();
+            let mut in_word = false;
+            for (idx, ch) in text.char_indices() {
+                if ch.is_whitespace() {
+                    if in_word {
+                        word_ends.push(idx);
+                        in_word = false;
+                    }
+                } else {
+                    in_word = true;
+                }
+            }
+            if in_word {
+                word_ends.push(text.len());
+            }
+            let total = word_ends.len();
+            let visible = ((total as f32) * r).floor() as usize;
+            if visible == 0 {
+                0
+            } else {
+                word_ends[(visible - 1).min(total - 1)]
+            }
+        }
+    }
+}
+
 /// Per-renderer text engine backed by **Parley** and **Swash**.
 ///
 /// Uses an isolated Fontique collection (`system_fonts: false`, `shared: false`)
@@ -183,7 +268,7 @@ struct RegisteredFont {
 /// leaking host system fonts.
 pub struct TextEngine {
     font_cx: FontContext,
-    layout_cx: LayoutContext<[u8; 4]>,
+    layout_cx: LayoutContext<TextBrush>,
     scale_cx: ScaleContext,
     fonts: HashMap<String, RegisteredFont>,
     next_family_id: u64,
@@ -254,8 +339,8 @@ impl TextEngine {
     /// at `(0, 0)` on the first line's baseline.
     pub fn layout_text(&mut self, spec: &TextSpec<'_>) -> Result<TextLayout, String> {
         let _face = self.font(spec.font)?;
-        let mut families = Vec::with_capacity(1 + spec.fallback_fonts.len());
-        families.push(
+        let mut base_families = Vec::with_capacity(1 + spec.fallback_fonts.len());
+        base_families.push(
             self.fonts
                 .get(spec.font)
                 .expect("primary font was just registered")
@@ -264,7 +349,7 @@ impl TextEngine {
         );
         for fb in spec.fallback_fonts {
             let _ = self.font(fb)?;
-            families.push(
+            base_families.push(
                 self.fonts
                     .get(fb)
                     .expect("fallback font was just registered")
@@ -273,26 +358,72 @@ impl TextEngine {
             );
         }
 
-        let family_names: Vec<FontFamilyName<'_>> = families
+        // Pre-register any per-span override fonts and build the combined text string.
+        let mut span_family_lists: Vec<Option<Vec<String>>> = Vec::with_capacity(spec.spans.len());
+        let mut combined_owned = String::new();
+        let mut span_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(spec.spans.len());
+        for span in spec.spans {
+            let start = combined_owned.len();
+            combined_owned.push_str(span.text);
+            let end = combined_owned.len();
+            span_ranges.push(start..end);
+            if let Some(span_font) = span.font {
+                let _ = self.font(span_font)?;
+                let mut fams = Vec::with_capacity(1 + base_families.len());
+                fams.push(
+                    self.fonts
+                        .get(span_font)
+                        .expect("span font was just registered")
+                        .family
+                        .clone(),
+                );
+                fams.extend(base_families.iter().cloned());
+                span_family_lists.push(Some(fams));
+            } else {
+                span_family_lists.push(None);
+            }
+        }
+
+        let full_text: &str = if spec.spans.is_empty() {
+            spec.content
+        } else {
+            &combined_owned
+        };
+
+        let base_family_names: Vec<FontFamilyName<'_>> = base_families
             .iter()
             .map(|n| FontFamilyName::named(n.as_str()))
+            .collect();
+        let span_family_name_vecs: Vec<Option<Vec<FontFamilyName<'_>>>> = span_family_lists
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|list| {
+                    list.iter()
+                        .map(|n| FontFamilyName::named(n.as_str()))
+                        .collect()
+                })
+            })
             .collect();
 
         let mut builder = self
             .layout_cx
-            .ranged_builder(&mut self.font_cx, spec.content, 1.0, false);
+            .ranged_builder(&mut self.font_cx, full_text, 1.0, false);
         builder.set_base_direction(match spec.direction {
             TextDirection::Auto => BaseDirection::Auto,
             TextDirection::Ltr => BaseDirection::Ltr,
             TextDirection::Rtl => BaseDirection::Rtl,
         });
         builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(
-            &family_names,
+            &base_family_names,
         ))));
         builder.push_default(StyleProperty::FontSize(spec.size));
         builder.push_default(StyleProperty::LineHeight(LineHeight::MetricsRelative(
             spec.line_height.max(0.01),
         )));
+        builder.push_default(StyleProperty::Brush(TextBrush {
+            fill_index: 0,
+            visible: true,
+        }));
         if spec.letter_spacing != 0.0 {
             builder.push_default(StyleProperty::LetterSpacing(spec.letter_spacing));
         }
@@ -300,7 +431,46 @@ impl TextEngine {
             builder.push_default(StyleProperty::FontWeight(FontWeight::new(w)));
         }
 
-        let mut layout: Layout<[u8; 4]> = builder.build(spec.content);
+        // Apply per-span style overrides.
+        for (idx, span) in spec.spans.iter().enumerate() {
+            let range = span_ranges[idx].clone();
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(fams) = &span_family_name_vecs[idx] {
+                builder.push(
+                    StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(fams))),
+                    range.clone(),
+                );
+            }
+            if let Some(sz) = span.size {
+                builder.push(StyleProperty::FontSize(sz), range.clone());
+            }
+            if let Some(w) = span.font_weight {
+                builder.push(StyleProperty::FontWeight(FontWeight::new(w)), range.clone());
+            }
+            if let Some(ls) = span.letter_spacing {
+                builder.push(StyleProperty::LetterSpacing(ls), range.clone());
+            }
+            if let Some(bi) = span.brush_index {
+                builder.push(
+                    StyleProperty::Brush(TextBrush { fill_index: bi, visible: true }),
+                    range,
+                );
+            }
+        }
+
+        // Apply progressive typewriter reveal by hiding the unrevealed tail while preserving
+        // full-text line breaks and alignment (zero layout jitter).
+        let cutoff = reveal_byte_cutoff(full_text, spec.reveal, spec.reveal_mode);
+        if cutoff < full_text.len() {
+            builder.push(
+                StyleProperty::Brush(TextBrush { fill_index: 0, visible: false }),
+                cutoff..full_text.len(),
+            );
+        }
+
+        let mut layout: Layout<TextBrush> = builder.build(full_text);
         let max_advance = (spec.max_width > 0.0).then_some(spec.max_width);
         layout.break_all_lines(max_advance);
         layout.set_alignment(Alignment::Left, AlignmentOptions::default());
@@ -329,6 +499,10 @@ impl TextEngine {
 
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    let brush = gr.style().brush;
+                    if !brush.visible {
+                        continue;
+                    }
                     let run = gr.run();
                     let glyphs: Vec<PositionedGlyph> = gr
                         .positioned_glyphs()
@@ -347,6 +521,7 @@ impl TextEngine {
                                 .iter()
                                 .map(|c| c.to_bits())
                                 .collect(),
+                            brush_index: brush.fill_index,
                             glyphs,
                         });
                     }
@@ -444,6 +619,7 @@ mod tests {
         TextSpec {
             font,
             content,
+            spans: &[],
             size,
             align,
             max_width,
@@ -452,6 +628,8 @@ mod tests {
             line_height: 1.0,
             font_weight: None,
             fallback_fonts: &[],
+            reveal: 1.0,
+            reveal_mode: RevealMode::Char,
         }
     }
 
@@ -651,5 +829,66 @@ mod tests {
             err.contains("nonexistent/font.ttf"),
             "error should include path: {err}"
         );
+    }
+
+    #[test]
+    fn rich_text_spans_apply_per_span_size_font_and_brush_index() {
+        let mut eng = TextEngine::new();
+        let reg = sample_font();
+        let bold = bold_font();
+        let spans = [
+            TextSpanSpec {
+                text: "Hello ",
+                font: None,
+                size: None,
+                font_weight: None,
+                letter_spacing: None,
+                brush_index: None,
+            },
+            TextSpanSpec {
+                text: "World",
+                font: Some(&bold),
+                size: Some(64.0),
+                font_weight: None,
+                letter_spacing: None,
+                brush_index: Some(1),
+            },
+        ];
+        let layout = eng
+            .layout_text(&TextSpec {
+                spans: &spans,
+                ..make_spec(&reg, "", 32.0, TextAlign::Left, 0.0)
+            })
+            .unwrap();
+        assert!(layout.runs.len() >= 2, "expected separate runs for distinct span styles");
+        assert!(layout.runs.iter().any(|r| r.brush_index == 0 && (r.font_size - 32.0).abs() < 0.1));
+        assert!(layout.runs.iter().any(|r| r.brush_index == 1 && (r.font_size - 64.0).abs() < 0.1));
+    }
+
+    #[test]
+    fn reveal_hides_tail_without_shifting_bounds_in_char_and_word_modes() {
+        assert_eq!(reveal_byte_cutoff("one two three", 0.0, RevealMode::Word), 0);
+        assert_eq!(reveal_byte_cutoff("one two three", 0.4, RevealMode::Word), 3);
+        assert_eq!(reveal_byte_cutoff("one two three", 0.7, RevealMode::Word), 7);
+        assert_eq!(reveal_byte_cutoff("one two three", 1.0, RevealMode::Word), 13);
+
+        let mut eng = TextEngine::new();
+        let font = sample_font();
+        let full = eng
+            .layout_text(&make_spec(&font, "ABCDEFGH", 40.0, TextAlign::Center, 0.0))
+            .unwrap();
+        let half = eng
+            .layout_text(&TextSpec {
+                reveal: 0.5,
+                reveal_mode: RevealMode::Char,
+                ..make_spec(&font, "ABCDEFGH", 40.0, TextAlign::Center, 0.0)
+            })
+            .unwrap();
+        let full_glyphs: usize = full.runs.iter().map(|r| r.glyphs.len()).sum();
+        let half_glyphs: usize = half.runs.iter().map(|r| r.glyphs.len()).sum();
+        assert_eq!(full_glyphs, 8);
+        assert_eq!(half_glyphs, 4);
+        // Bounds must stay identical for jitter-free centered typewriter reveal.
+        assert_eq!(full.bounds, half.bounds);
     }
 }
