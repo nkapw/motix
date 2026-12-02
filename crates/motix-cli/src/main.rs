@@ -84,6 +84,12 @@ fn run(args: &[String]) -> Result<String, String> {
             preview::run(scene, scene_path.clone()).map_err(|e| format!("preview failed: {e}"))?;
             Ok("preview closed".to_string())
         }
+        "studio" => {
+            let scene_path = args.get(1).ok_or("studio requires a scene.json path")?;
+            let scene = load_scene(scene_path)?;
+            motix_studio::run(scene, scene_path.clone()).map_err(|e| format!("studio failed: {e}"))?;
+            Ok("studio closed".to_string())
+        }
         "schema" => Ok(scene_json::json_schema()),
         "mcp" => {
             mcp::run_stdio()?;
@@ -101,6 +107,7 @@ const USAGE: &str = "Usage:
   motix inspect <scene.json> [seconds]                        inspect layer bounds & overlaps (CPU JSON)
   motix validate <scene.json>                                 validate scene without GPU
   motix preview <scene.json>                                  open realtime preview window
+  motix studio <scene.json>                                   open Motix Studio (inspect, timeline, pins, export)
   motix schema                                                print JSON Schema (draft 2020-12)
   motix mcp                                                   run MCP server over stdio";
 

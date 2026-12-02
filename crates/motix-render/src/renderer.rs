@@ -113,6 +113,11 @@ impl SceneRenderer {
         self.canvas
     }
 
+    /// Returns the internal `Rgba8Unorm` canvas texture view for zero-copy UI embedding (e.g. `egui-wgpu`).
+    pub fn canvas_view(&self) -> &wgpu::TextureView {
+        &self.canvas_view
+    }
+
     /// Clears cached media assets (images, SVGs, Lotties, videos, audio) — e.g. on hot-reload.
     pub fn clear_asset_cache(&mut self) {
         self.assets = AssetCache::new();

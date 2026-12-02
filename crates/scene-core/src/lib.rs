@@ -6,6 +6,7 @@
 
 pub mod easing;
 pub mod particle;
+pub mod review;
 pub mod track;
 
 use schemars::JsonSchema;

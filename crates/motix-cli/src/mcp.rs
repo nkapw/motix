@@ -1,5 +1,6 @@
 //! Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0) exposing
-//! `schema`, `validate`, `inspect`, `frame`, `storyboard`, and `render` tools for AI agents.
+//! `schema`, `validate`, `inspect`, `frame`, `storyboard`, `render`, `pins_list`,
+//! and `pins_resolve` tools for AI agents.
 //!
 //! Invoked via `motix mcp`. Each line on stdin is a single JSON-RPC message;
 //! responses are emitted as single-line JSON on stdout.
@@ -10,6 +11,7 @@ use crate::{
     RenderOptions,
 };
 use motix_encode::EncoderMode;
+use scene_core::review::{pins_queue_path, PinStatus};
 use scene_core::Scene;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -182,6 +184,35 @@ fn list_tools() -> Value {
                 },
                 "required": ["out_path"]
             }
+        },
+        {
+            "name": "pins_list",
+            "description": "Poll spatial review pins dropped in Motix Studio from the scene's sidecar feedback queue (<stem>.motix-pins.json).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene_path": { "type": "string", "description": "Path to the scene JSON file on disk." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "resolved", "all"],
+                        "description": "Filter pins by status (default: 'open')."
+                    }
+                },
+                "required": ["scene_path"]
+            }
+        },
+        {
+            "name": "pins_resolve",
+            "description": "Mark one or all open Motix Studio spatial review pins as resolved in the scene's sidecar feedback queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene_path": { "type": "string", "description": "Path to the scene JSON file on disk." },
+                    "pin_id": { "type": "integer", "description": "Specific pin ID to resolve. Omit to resolve all open pins." },
+                    "resolution": { "type": "string", "description": "Optional short note describing how the pin was addressed." }
+                },
+                "required": ["scene_path"]
+            }
         }
     ])
 }
@@ -261,8 +292,73 @@ fn call_tool(params: &Value) -> Value {
                 RenderOptions { encoder: enc, start, end, transparent },
             )
         })(),
+        "pins_list" => (|| {
+            let scene_path = args
+                .get("scene_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "required argument `scene_path` must be a string".to_string())?;
+            let filter = args.get("status").and_then(Value::as_str).unwrap_or("open");
+            let queue = scene_json::load_review_queue(scene_path).map_err(|e| e.message)?;
+            let pins: Vec<_> = queue
+                .pins
+                .into_iter()
+                .filter(|p| match filter {
+                    "open" => p.status == PinStatus::Open,
+                    "resolved" => p.status == PinStatus::Resolved,
+                    "all" => true,
+                    _ => true,
+                })
+                .collect();
+            let payload = json!({
+                "scene_path": queue.scene_path,
+                "queue_file": pins_queue_path(scene_path).to_string_lossy(),
+                "count": pins.len(),
+                "pins": pins,
+            });
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("failed to serialize pins: {e}"))
+        })(),
+        "pins_resolve" => (|| {
+            let scene_path = args
+                .get("scene_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "required argument `scene_path` must be a string".to_string())?;
+            let target_id = args.get("pin_id").and_then(Value::as_u64).map(|v| v as usize);
+            let resolution = args
+                .get("resolution")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut queue = scene_json::load_review_queue(scene_path).map_err(|e| e.message)?;
+            let mut resolved_ids = Vec::new();
+            for pin in &mut queue.pins {
+                let matches = match target_id {
+                    Some(id) => pin.id == id,
+                    None => pin.status == PinStatus::Open,
+                };
+                if matches {
+                    pin.status = PinStatus::Resolved;
+                    if let Some(ref note) = resolution {
+                        pin.resolution = Some(note.clone());
+                    }
+                    resolved_ids.push(pin.id);
+                }
+            }
+            if let Some(id) = target_id {
+                if resolved_ids.is_empty() {
+                    return Err(format!("pin #{id} not found in review queue for '{scene_path}'"));
+                }
+            }
+            let saved_path =
+                scene_json::save_review_queue(scene_path, &queue).map_err(|e| e.message)?;
+            Ok(format!(
+                "RESOLVED: {} pin(s) {:?} in {}",
+                resolved_ids.len(),
+                resolved_ids,
+                saved_path.display()
+            ))
+        })(),
         other => Err(format!(
-            "unknown tool '{other}'; available tools: schema, validate, inspect, frame, storyboard, render"
+            "unknown tool '{other}'; available tools: schema, validate, inspect, frame, storyboard, render, pins_list, pins_resolve"
         )),
     };
 
@@ -309,8 +405,84 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["schema", "validate", "inspect", "frame", "storyboard", "render"]
+            vec![
+                "schema",
+                "validate",
+                "inspect",
+                "frame",
+                "storyboard",
+                "render",
+                "pins_list",
+                "pins_resolve"
+            ]
         );
+    }
+
+    #[test]
+    fn mcp_pins_list_and_resolve_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("motix-mcp-pins-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let scene_path = dir.join("demo.json");
+        let scene_str = scene_path.to_string_lossy().to_string();
+
+        let queue = scene_core::review::ReviewQueue {
+            scene_path: scene_str.clone(),
+            pins: vec![scene_core::review::ReviewPin {
+                id: 1,
+                t: 1.25,
+                canvas_x: 320.0,
+                canvas_y: 180.0,
+                layer_id: Some("title".into()),
+                bounds: Some([100.0, 140.0, 540.0, 220.0]),
+                note: "Shift right 20px".into(),
+                status: PinStatus::Open,
+                resolution: None,
+            }],
+        };
+        let qpath = scene_json::save_review_queue(&scene_path, &queue).unwrap();
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "pins_list",
+                "arguments": { "scene_path": scene_str }
+            }
+        });
+        let list_resp = process_message(&list_req.to_string()).unwrap();
+        assert_eq!(list_resp["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["pins"][0]["layer_id"], "title");
+
+        let res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pins_resolve",
+                "arguments": {
+                    "scene_path": scene_str,
+                    "pin_id": 1,
+                    "resolution": "Shifted title x += 20"
+                }
+            }
+        });
+        let res_resp = process_message(&res_req.to_string()).unwrap();
+        assert_eq!(res_resp["result"]["isError"], false);
+
+        // Open pins list should now be empty.
+        let list_after = process_message(&list_req.to_string()).unwrap();
+        let body_after: Value =
+            serde_json::from_str(list_after["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body_after["count"], 0);
+
+        let _ = std::fs::remove_file(qpath);
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

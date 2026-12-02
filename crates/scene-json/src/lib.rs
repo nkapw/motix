@@ -51,6 +51,62 @@ pub fn json_schema() -> String {
     serde_json::to_string_pretty(&schema).expect("JSON Schema serialization must succeed")
 }
 
+/// Loads the Studio <-> MCP spatial review queue sidecar for `scene_path`.
+///
+/// Returns an empty [`scene_core::review::ReviewQueue`] if the sidecar file does
+/// not yet exist.
+pub fn load_review_queue(
+    scene_path: impl AsRef<Path>,
+) -> Result<scene_core::review::ReviewQueue, SceneError> {
+    let scene_str = scene_path.as_ref().to_string_lossy().into_owned();
+    let queue_path = scene_core::review::pins_queue_path(&scene_path);
+    if !queue_path.exists() {
+        return Ok(scene_core::review::ReviewQueue {
+            scene_path: scene_str,
+            pins: Vec::new(),
+        });
+    }
+    let raw = std::fs::read_to_string(&queue_path).map_err(|e| {
+        SceneError::new(format!(
+            "cannot read review queue '{}': {e}",
+            queue_path.display()
+        ))
+    })?;
+    let mut queue: scene_core::review::ReviewQueue =
+        serde_json::from_str(&raw).map_err(|e| {
+            SceneError::new(format!(
+                "invalid review queue JSON '{}': {e}",
+                queue_path.display()
+            ))
+        })?;
+    if queue.scene_path.is_empty() {
+        queue.scene_path = scene_str;
+    }
+    Ok(queue)
+}
+
+/// Persists the Studio <-> MCP spatial review queue sidecar alongside `scene_path`.
+pub fn save_review_queue(
+    scene_path: impl AsRef<Path>,
+    queue: &scene_core::review::ReviewQueue,
+) -> Result<std::path::PathBuf, SceneError> {
+    let queue_path = scene_core::review::pins_queue_path(&scene_path);
+    if let Some(parent) = queue_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let json = serde_json::to_string_pretty(queue)
+        .map_err(|e| SceneError::new(format!("failed to serialize review queue: {e}")))?;
+    std::fs::write(&queue_path, json).map_err(|e| {
+        SceneError::new(format!(
+            "cannot write review queue '{}': {e}",
+            queue_path.display()
+        ))
+    })?;
+    Ok(queue_path)
+}
+
 /// Parses and validates a [`Scene`] from a JSON string.
 pub fn parse_scene(json: &str) -> Result<Scene, SceneError> {
     let mut de = serde_json::Deserializer::from_str(json);

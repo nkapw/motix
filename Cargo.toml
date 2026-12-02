@@ -6,6 +6,7 @@ members = [
     "crates/motix-text",
     "crates/motix-render",
     "crates/motix-encode",
+    "crates/motix-studio",
     "crates/motix-cli",
 ]
 
@@ -31,6 +32,9 @@ peniko = "0.6"
 kurbo = "0.13"
 winit = "0.30"
 pollster = "0.4"
+egui = "0.37"
+egui-wgpu = { version = "0.37", default-features = false, features = ["winit"] }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "wayland", "x11"] }
 
 # Pure-Rust text stack (no C dependencies, no unsafe): layout/shaping/BiDi/line-breaking via parley,
 # font introspection and glyph rasterization via swash.
@@ -43,3 +47,4 @@ scene-json = { path = "crates/scene-json" }
 motix-text = { path = "crates/motix-text" }
 motix-render = { path = "crates/motix-render" }
 motix-encode = { path = "crates/motix-encode" }
+motix-studio = { path = "crates/motix-studio" }

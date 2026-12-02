@@ -14,6 +14,7 @@ pub mod hud;
 pub mod lottie;
 pub mod offscreen;
 pub mod renderer;
+pub mod storyboard;
 pub mod svg;
 pub mod video;
 

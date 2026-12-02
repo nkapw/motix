@@ -1,0 +1,21 @@
+[package]
+name = "motix-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native flat-minimal Inspect & Agentic Review GUI for Motix (egui + wgpu 30)"
+
+[dependencies]
+scene-core = { workspace = true }
+scene-json = { workspace = true }
+motix-text = { workspace = true }
+motix-render = { workspace = true }
+motix-encode = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+pollster = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+egui-winit = { workspace = true }
+serde_json = { workspace = true }
+png = { workspace = true }

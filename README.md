@@ -4,12 +4,12 @@ Native, browserless GPU motion graphics renderer for *agentic video generation* 
 a fast native alternative to Remotion built on **Rust + Vello 0.12 + Parley 0.13 + Swash 0.2 + wgpu 30**
 (single codebase targeting Vulkan, Metal, DX12, and OpenGL; 100% pure Rust, `#![forbid(unsafe_code)]`).
 
-**Status: Phase 0–4 complete (v1 + full Phase 4 roadmap)**
+**Status: Phase 0–5 complete (v1 + Phase 4 roadmap + Native Motix Studio GUI)**
 - **Vector Primitives & Animation**: `rect`, `circle`, SVG `path` (`d`), `stroke` (`color`/`width`/`line_cap`/`line_join`/`dash`/`dash_offset`), animated `trim_start`/`trim_end`, linear & radial gradients, `ColorTrack`, custom `anchor`/`pivot`, non-uniform `scale: [sx, sy]`, `Group` `clip`/`mask`, and per-layer `blend_mode` (`normal`/`multiply`/`screen`/`overlay`/`add`)
 - **Kinetic Typography (`Parley 0.13` + `Swash 0.2`)**: inline rich `spans`, zero-jitter typewriter `reveal` (`char`/`word`), auto-sized `background` pill boxes, `direction` (`auto`/`ltr`/`rtl`), `letter_spacing`, `line_height`, `font_weight`, and `fallback_fonts`
 - **Media & Assets**: `image` (PNG/JPEG/WebP), vector `svg` (`usvg` -> Vello), pure-Rust `lottie` JSON -> Vello, `video` clips (`ffmpeg`/`ffprobe`), plus transparent alpha export (WebM VP9 & ProRes 4444 `.mov`) and `--start`/`--end` partial rendering
 - **Effects, Particles, Camera & Audio-Reactive**: keyframe-animatable `blur`, dual-color `glow` (`color` + `color_outer`), `drop_shadow`, directional `motion_blur`; closed-form deterministic `particle` emitters with `turbulence`/`turbulence_freq`; scene-level 2D `camera` (`position`/`zoom`/`rotation`) + `layer.fixed` HUD pin + `transition_in`/`transition_out` presets (`fade`, `slide_*`, `zoom_*`, `wipe_*`); 48 kHz multi-track audio mixing + deterministic RMS/peak & radix-2 FFT `audio_reactive` layer bindings
-- **Agentic Tooling & Live Preview**: `motix validate`, `motix inspect` (pure-CPU bounds/overlap diagnostics), `motix storyboard` (labeled PNG contact sheet), `motix schema` (JSON Schema draft 2020-12), **`motix mcp`** (stdio JSON-RPC 2.0 MCP server), auto-layout `Group` (`row`/`column`/`gap`/`padding`/`align`), and `motix preview` with hot-reload, frame-step scrubbing, and vector HUD overlay
+- **Agentic Tooling, Live Preview & Motix Studio**: `motix validate`, `motix inspect` (pure-CPU bounds/overlap diagnostics), `motix storyboard` (labeled PNG contact sheet), `motix schema` (JSON Schema draft 2020-12), **`motix mcp`** (stdio JSON-RPC 2.0 MCP server), auto-layout `Group` (`row`/`column`/`gap`/`padding`/`align`), `motix preview` (hot-reload + frame-stepping + HUD), and **`motix studio`** (native flat-minimal Dark/Light Inspect & Agentic Review GUI built on `egui 0.37` + `wgpu 30`)
 
 ## Workspace Structure
 
@@ -20,7 +20,8 @@ crates/
 ├── motix-text     # 100% pure-Rust `#![forbid(unsafe_code)]` text engine: Parley (BiDi/wrap/spans/reveal) + Swash
 ├── motix-render   # Vello 0.12 + wgpu 30 renderer, compute effects (`effects.wgsl`), SVG/Lottie/Video, Audio FFT, HUD
 ├── motix-encode   # Async `ffmpeg` pipeline (HW/SW H.264, transparent WebM/ProRes, WAV/ffmpeg audio mixer + AAC mux)
-└── motix-cli      # CLI binary `motix`: render | frame | storyboard | inspect | validate | preview | schema | mcp
+├── motix-studio   # Native Zed-minimal Inspect & Agentic Review GUI (egui 0.37 + egui-wgpu 0.37, `#![forbid(unsafe_code)]`)
+└── motix-cli      # CLI binary `motix`: render | frame | storyboard | inspect | validate | preview | studio | schema | mcp
 ```
 
 ## Build & Quick Start
@@ -50,6 +51,9 @@ cargo run -- render     examples/media-4d.json overlay.webm --transparent
 # Interactive realtime preview with hot-reload, frame-stepping, and HUD overlay:
 # Controls: Space (play/pause) | ←/→ (±1f, Shift ±10f) | Home/End | H (HUD) | R (restart) | Esc
 cargo run -- preview    examples/phase-4e.json
+
+# Launch Motix Studio (Inspect, Timeline Scrubber, Storyboard QA, Agent Pins, Export Modal, Dark/Light):
+cargo run -- studio     examples/phase-4e.json
 
 # Run MCP server over stdio (tools: schema, validate, inspect, frame, storyboard, render):
 cargo run -- mcp

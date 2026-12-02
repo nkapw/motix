@@ -14,6 +14,7 @@ scene-json = { workspace = true }
 motix-text = { workspace = true }
 motix-render = { workspace = true }
 motix-encode = { workspace = true }
+motix-studio = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 pollster = { workspace = true }
